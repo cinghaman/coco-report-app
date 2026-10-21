@@ -14,13 +14,28 @@ import {
  */
 export async function POST(request: NextRequest) {
   try {
-    const supabase = await createServerSupabaseClient()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
+    const admin = supabaseAdmin
+    if (!admin) {
+      return NextResponse.json({ error: 'Admin client not configured' }, { status: 500 })
+    }
 
-    if (authError || !user) {
+    // Cookie sessions often are not visible to this route after middleware refresh.
+    // The browser also sends the current access token so staff submits still notify.
+    const bearer = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim()
+    let userId: string | null = null
+    if (bearer) {
+      const { data: tokenUser, error: tokenError } = await admin.auth.getUser(bearer)
+      if (!tokenError && tokenUser.user) userId = tokenUser.user.id
+    }
+    if (!userId) {
+      const supabase = await createServerSupabaseClient()
+      const {
+        data: { user },
+      } = await supabase.auth.getUser()
+      userId = user?.id ?? null
+    }
+
+    if (!userId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
@@ -39,10 +54,10 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const { data: profile, error: profileError } = await supabase
+    const { data: profile, error: profileError } = await admin
       .from('users')
       .select('id, role, venue_ids, email, display_name')
-      .eq('id', user.id)
+      .eq('id', userId)
       .single()
 
     if (profileError || !profile) {
@@ -58,11 +73,6 @@ export async function POST(request: NextRequest) {
 
     if (!canNotify) {
       return NextResponse.json({ error: 'Access denied for this venue' }, { status: 403 })
-    }
-
-    const admin = supabaseAdmin
-    if (!admin) {
-      return NextResponse.json({ error: 'Admin client not configured' }, { status: 500 })
     }
 
     const { data: adminUsers, error: usersError } = await admin

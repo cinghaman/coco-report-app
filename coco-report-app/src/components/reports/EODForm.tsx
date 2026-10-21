@@ -624,10 +624,13 @@ export default function EODForm({ user, initialData }: EODFormProps) {
 
           // Recipients resolved server-side (staff cannot read other users via RLS)
           try {
+            const { data: sessionData } = await supabase.auth.getSession()
+            const accessToken = sessionData.session?.access_token
             const emailResponse = await fetch('/api/reports/notify-venue', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
+                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
               },
               body: JSON.stringify({
                 venueId: venueIdForEmail,

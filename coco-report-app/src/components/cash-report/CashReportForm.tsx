@@ -303,9 +303,14 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
         `
 
         // Recipients resolved server-side (avoids RLS blocking staff/non-admin lookups)
+        const { data: sessionData } = await supabase.auth.getSession()
+        const accessToken = sessionData.session?.access_token
         const emailResponse = await fetch('/api/reports/notify-venue', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
           body: JSON.stringify({
             venueId,
             subject,
