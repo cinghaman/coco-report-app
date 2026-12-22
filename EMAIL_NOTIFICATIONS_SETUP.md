@@ -156,9 +156,6 @@ CRON_SECRET=replace_with_a_long_random_secret
 
 ## 🔍 API Endpoints
 
-### Email Sending
-- `POST /api/send-email` - Authenticated email sending
-
 ### Notifications
 - `POST /api/reports/notify-venue` - Notify a venue's admins/owners of a report or cash report
 - `GET /api/cron/monthly-reports` - Scheduled monthly venue reports (requires `CRON_SECRET`)

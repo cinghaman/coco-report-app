@@ -98,7 +98,7 @@
 - **Save:** `EODForm.handleSave('draft' \| 'submitted')` builds `DailyReport`, then:
   - **Create:** `supabase.from('daily_reports').insert([...]).select().single()`.
   - **Edit:** `update(...).eq('id', ...).select().single()`.
-- **Submit:** Status `approved`, `submitted_at` / `approved_at` / `approved_by` set; optional email to admins via `/api/send-email`.
+- **Submit:** Status `approved`, `submitted_at` / `approved_at` / `approved_by` set; email to the venue's admins/owners via `/api/reports/notify-venue`.
 
 **Tables:** `daily_reports`; related `report_withdrawals`, `report_representacja_1`, `report_service_kwotowy`, `report_strata`.
 

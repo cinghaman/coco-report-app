@@ -150,8 +150,7 @@ coco-report-app/
 │   │   ├── api/                # API Routes
 │   │   │   ├── admin/          # Admin endpoints
 │   │   │   ├── auth/           # Auth endpoints
-│   │   │   ├── reports/        # Report endpoints
-│   │   │   └── send-email/     # Email service
+│   │   │   └── reports/        # Report endpoints
 │   │   ├── admin/              # Admin pages
 │   │   ├── analytics/          # Analytics page
 │   │   ├── auth/               # Auth pages (login, reset-password)
@@ -216,7 +215,7 @@ coco-report-app/
 - `DELETE /api/reports/[id]` - Delete report (admin/owner only)
 
 ### Email
-- `POST /api/send-email` - Send email (authenticated)
+- `POST /api/reports/notify-venue` - Email a venue's admins/owners about a report
 
 ### Analytics
 - `POST /api/analytics` - Get analytics data
