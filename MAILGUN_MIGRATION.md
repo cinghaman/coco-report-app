@@ -15,7 +15,7 @@ Migrated email sending functionality from Resend API to Mailgun API for all emai
 - ✅ Removed `resend`
 
 ### 2. API Routes Updated
-- ✅ `/api/send-email` - Authenticated email endpoint
+- ✅ `/api/send-email` - Authenticated email endpoint — since removed (unused)
 - ✅ `/api/send-email-unauthenticated` - Public email endpoint (password reset) — since removed (unused)
 - ✅ `/api/auth/reset-password` - Password reset email
 
