@@ -12,11 +12,11 @@ Migrated email sending functionality from Resend API to Mailgun API for all emai
 ### 1. Package Dependencies
 - ✅ Added `mailgun.js` v11.1.0
 - ✅ Added `form-data` v4.0.1
-- ⚠️ Removed `resend` (can be removed after testing)
+- ✅ Removed `resend`
 
 ### 2. API Routes Updated
 - ✅ `/api/send-email` - Authenticated email endpoint
-- ✅ `/api/send-email-unauthenticated` - Public email endpoint (password reset)
+- ✅ `/api/send-email-unauthenticated` - Public email endpoint (password reset) — since removed (unused)
 - ✅ `/api/auth/reset-password` - Password reset email
 
 ### 3. Environment Variables
@@ -116,11 +116,6 @@ const data = await mg.messages.create(mailgunDomain, {
    - Test user creation notifications
    - Verify all email types are working
 
-4. **Remove Resend (Optional):**
-   ```bash
-   npm uninstall resend
-   ```
-
 ## Migration Checklist
 
 - [x] Install Mailgun packages
@@ -133,7 +128,7 @@ const data = await mg.messages.create(mailgunDomain, {
 - [ ] Test email sending in development
 - [ ] Update Vercel environment variables
 - [ ] Test email sending in production
-- [ ] Remove Resend package (optional)
+- [x] Remove Resend package
 
 ## Troubleshooting
 

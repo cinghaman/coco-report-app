@@ -15,15 +15,36 @@ All email notifications are now implemented using Mailgun API. This document out
 
 #### ✅ New Report Added
 - **Trigger:** When a report is submitted (not draft)
-- **Recipients:** All users with `admin` or `owner` role
-- **Location:** `src/components/reports/EODForm.tsx` (handleSave function)
+- **Recipients:** Users with `admin` or `owner` role who are assigned to the venue
+- **Location:** `src/components/reports/EODForm.tsx` → `src/app/api/reports/notify-venue/route.ts`
 - **Content:** Report details, venue, date, revenue summary
 
 #### ✅ Report Deleted
 - **Trigger:** When an admin deletes a report
-- **Recipients:** All users with `admin` or `owner` role
+- **Recipients:** Users with `admin` or `owner` role who are assigned to the venue
 - **Location:** `src/app/api/reports/[id]/route.ts` (DELETE method)
 - **Content:** Report details, deleted by, venue, date
+
+#### ✅ Cash Report Saved
+- **Trigger:** When a cash report is saved
+- **Recipients:** Users with `admin` or `owner` role who are assigned to the venue
+- **Location:** `src/components/cash-report/CashReportForm.tsx` → `src/app/api/reports/notify-venue/route.ts`
+- **Content:** Line items, closing cash, link to the cash report
+
+#### ✅ Cash Report Deleted
+- **Trigger:** When a cash report is deleted
+- **Recipients:** Users with `admin` or `owner` role who are assigned to the venue
+- **Location:** `src/app/api/cash-reports/[id]/route.ts` (DELETE method)
+- **Content:** Venue, date, deleted by, opening cash
+
+#### ✅ Monthly Venue Report
+- **Trigger:** Vercel Cron at 07:00 UTC on the 1st of each month (`vercel.json`), or sent manually by an admin/owner
+- **Recipients:** Users with `admin` or `owner` role who are assigned to the venue
+- **Location:** `src/app/api/cron/monthly-reports/route.ts`
+- **Content:** Month totals per venue compared with the prior month
+- **Note:** The scheduled run requires `CRON_SECRET`. Venues with no approved reports in either month are skipped.
+
+> Venue emails only go to admins and owners with that venue in `venue_ids`. An owner with no assigned venues gets none.
 
 #### ✅ New User Created (by Admin)
 - **Trigger:** When an admin creates a new user
@@ -91,7 +112,7 @@ For self-signup email verification to work:
 
 ### Mailgun Configuration
 
-All emails are sent via Mailgun. Ensure these environment variables are set:
+All emails except Supabase's signup verification are sent via Mailgun. Ensure these environment variables are set:
 
 ```env
 MAILGUN_API_KEY=your_mailgun_api_key_here
@@ -99,6 +120,14 @@ MAILGUN_DOMAIN=coco-notifications.info
 MAILGUN_API_URL=https://api.eu.mailgun.net
 MAILGUN_FROM_EMAIL=postmaster@coco-notifications.info
 MAILGUN_FROM_NAME=Coco Reporting
+```
+
+Venue emails use the venue's name as the sender (e.g. `Thai Varso Reporting`) instead of `MAILGUN_FROM_NAME`.
+
+Scheduled monthly reports also need:
+
+```env
+CRON_SECRET=replace_with_a_long_random_secret
 ```
 
 ---
@@ -129,9 +158,11 @@ MAILGUN_FROM_NAME=Coco Reporting
 
 ### Email Sending
 - `POST /api/send-email` - Authenticated email sending
-- `POST /api/send-email-unauthenticated` - Public email sending (password reset, approvals)
 
 ### Notifications
+- `POST /api/reports/notify-venue` - Notify a venue's admins/owners of a report or cash report
+- `GET /api/cron/monthly-reports` - Scheduled monthly venue reports (requires `CRON_SECRET`)
+- `POST /api/cron/monthly-reports` - Send monthly venue reports manually (admin/owner)
 - `POST /api/users/signup-notification` - Notify admins of new signup
 
 ---
@@ -179,5 +210,5 @@ To test email notifications:
 
 ---
 
-**Last Updated:** January 21, 2025
+**Last Updated:** December 22, 2026
 
