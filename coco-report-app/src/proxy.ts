@@ -1,5 +1,6 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
+import { isSuperAdminEmail } from '@/lib/super-admin'
 
 export async function proxy(request: NextRequest) {
   let response = NextResponse.next({
@@ -16,8 +17,8 @@ export async function proxy(request: NextRequest) {
         getAll() {
           return request.cookies.getAll()
         },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) => {
+        setAll(cookiesToSet, headers) {
+          cookiesToSet.forEach(({ name, value }) => {
             request.cookies.set(name, value)
           })
           response = NextResponse.next({
@@ -26,6 +27,8 @@ export async function proxy(request: NextRequest) {
           cookiesToSet.forEach(({ name, value, options }) =>
             response.cookies.set(name, value, options)
           )
+          // Stops a CDN from caching a response that carries someone's session
+          Object.entries(headers).forEach(([key, value]) => response.headers.set(key, value))
         },
       },
     }
@@ -37,9 +40,8 @@ export async function proxy(request: NextRequest) {
   const { data: { user } } = await supabase.auth.getUser()
 
   const copyCookiesTo = (target: NextResponse) => {
-    response.cookies.getAll().forEach(({ name, value }) =>
-      target.cookies.set(name, value)
-    )
+    // Keep each cookie's own path and lifetime, or a refreshed session is lost early
+    response.cookies.getAll().forEach((cookie) => target.cookies.set(cookie))
   }
 
   // Allow access to login, auth callback, and pending approval (no auth required)
@@ -69,10 +71,8 @@ export async function proxy(request: NextRequest) {
       .eq('id', user.id)
       .single()
 
-    const superAdminEmails = ['admin@thoughtbulb.dev', 'shetty.aneet@gmail.com']
-    const isSuperAdmin = userProfile?.email && superAdminEmails.includes(userProfile.email)
 
-    if (userProfile && !userProfile.approved && !isSuperAdmin) {
+    if (userProfile && !userProfile.approved && !isSuperAdminEmail(userProfile.email)) {
       const redirectRes = NextResponse.redirect(new URL('/pending-approval', request.url))
       copyCookiesTo(redirectRes)
       return redirectRes

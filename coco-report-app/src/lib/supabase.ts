@@ -1,46 +1,24 @@
 import { createBrowserClient } from '@supabase/ssr'
+import type { SupabaseClient } from '@supabase/supabase-js'
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
 
-// Singleton browser client instance to avoid multiple GoTrueClient instances
-// Using a function to lazily initialize the client only when needed
-let browserClientInstance: ReturnType<typeof createBrowserClient> | null = null
+let browserClient: SupabaseClient | null = null
 
-function getBrowserClient() {
-  if (typeof window === 'undefined') {
-    return null
-  }
-  
+/** One shared client per browser tab. Only call this in the browser. */
+export function createClientComponentClient(): SupabaseClient {
   if (!supabaseUrl || !supabaseAnonKey) {
     throw new Error('Supabase environment variables are not configured')
   }
-  
-  // Return singleton instance if it exists
-  if (browserClientInstance) {
-    return browserClientInstance
-  }
-  
-  // Create new instance only if it doesn't exist
-  // createBrowserClient handles its own singleton internally based on storage key
-  // but we also maintain a module-level singleton to ensure consistency
-  browserClientInstance = createBrowserClient(supabaseUrl, supabaseAnonKey)
-  return browserClientInstance
+  browserClient ??= createBrowserClient(supabaseUrl, supabaseAnonKey)
+  return browserClient
 }
 
-// Browser client for SSR - returns singleton instance
-export const createClientComponentClient = () => {
-  const client = getBrowserClient()
-  if (!client) {
-    throw new Error('createClientComponentClient can only be called in browser environment')
-  }
-  return client
-}
-
-// Export singleton for backward compatibility
-// This ensures existing code continues to work while we migrate
-// Only available in browser environment
-export const supabase = getBrowserClient()
+/** Shared browser client. Null while rendering on the server, so use it in effects and handlers. */
+export const supabase = (
+  typeof window === 'undefined' ? null : createClientComponentClient()
+) as SupabaseClient
 
 // Database types based on our schema
 export type UserRole = 'staff' | 'admin' | 'owner'
@@ -61,6 +39,7 @@ export interface User {
   display_name?: string
   role: UserRole
   venue_ids: string[]
+  approved?: boolean
   created_at: string
 }
 

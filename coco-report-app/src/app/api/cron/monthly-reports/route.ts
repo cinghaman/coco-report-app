@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createServerSupabaseClient } from '@/lib/auth'
+import { requireUser } from '@/lib/api-auth'
 import { supabaseAdmin } from '@/lib/supabase-admin'
 import { sendMailgunEmails } from '@/lib/mailgun-send'
 import {
@@ -131,7 +131,7 @@ async function runMonthlyReports(options: {
         recipients,
         reportCount: current.reportCount,
         priorReportCount: previous.reportCount,
-        emailsSent: emailResult.results.filter((r) => r.success).length,
+        emailsSent: emailResult.sent,
       })
     } catch (error: unknown) {
       results.push({
@@ -151,40 +151,6 @@ async function runMonthlyReports(options: {
     monthKey: month.key,
     results,
   }
-}
-
-async function resolveCallerVenueScope(): Promise<
-  | { ok: true; venueIds: string[] | null }
-  | { ok: false; status: number; error: string }
-> {
-  const supabase = await createServerSupabaseClient()
-  const {
-    data: { user },
-  } = await supabase.auth.getUser()
-
-  if (!user) {
-    return { ok: false, status: 401, error: 'Unauthorized' }
-  }
-
-  const { data: profile } = await supabase
-    .from('users')
-    .select('role, venue_ids')
-    .eq('id', user.id)
-    .single()
-
-  if (!profile || (profile.role !== 'owner' && profile.role !== 'admin')) {
-    return { ok: false, status: 403, error: 'Only admins and owners can send monthly reports' }
-  }
-
-  if (profile.role === 'owner') {
-    return { ok: true, venueIds: null }
-  }
-
-  const assigned = profile.venue_ids ?? []
-  if (assigned.length === 0) {
-    return { ok: false, status: 403, error: 'No venues assigned' }
-  }
-  return { ok: true, venueIds: assigned }
 }
 
 /**
@@ -229,22 +195,19 @@ export async function POST(request: NextRequest) {
 
     let venueIds: string[] | null = body.venueId ? [body.venueId] : null
 
-    if (authorizeCron(request)) {
-      // cron can send all venues or a single venueId
-    } else {
-      const scope = await resolveCallerVenueScope()
-      if (!scope.ok) {
-        return NextResponse.json({ error: scope.error }, { status: scope.status })
-      }
+    // The cron job may send any venue; people only the venues assigned to them
+    if (!authorizeCron(request)) {
+      const auth = await requireUser(request, ['admin', 'owner'])
+      if (!auth.ok) return auth.response
 
-      if (body.venueId) {
-        if (scope.venueIds && !scope.venueIds.includes(body.venueId)) {
-          return NextResponse.json({ error: 'Access denied for this venue' }, { status: 403 })
-        }
-        venueIds = [body.venueId]
-      } else {
-        venueIds = scope.venueIds
+      const scope = auth.user.role === 'owner' ? null : auth.user.venueIds
+      if (scope?.length === 0) {
+        return NextResponse.json({ error: 'No venues assigned' }, { status: 403 })
       }
+      if (body.venueId && scope && !scope.includes(body.venueId)) {
+        return NextResponse.json({ error: 'Access denied for this venue' }, { status: 403 })
+      }
+      venueIds = body.venueId ? [body.venueId] : scope
     }
 
     const payload = await runMonthlyReports({

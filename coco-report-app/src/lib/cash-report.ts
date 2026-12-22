@@ -1,8 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Venue } from './supabase'
-import { isHiddenFromDashboard } from './dashboard-venue-filter'
 
-/** Active venues available for cash reports (excludes dashboard-hidden locations). */
+/** Active venues available for cash reports. */
 export async function fetchCashReportVenues(
   supabase: SupabaseClient
 ): Promise<Venue[]> {
@@ -13,7 +12,7 @@ export async function fetchCashReportVenues(
     .order('name')
 
   if (error) throw error
-  return (data ?? []).filter((v) => !isHiddenFromDashboard(v))
+  return (data ?? [])
 }
 
 /** Net movement from line items: sum(income) − sum(expense). */
@@ -24,25 +23,6 @@ export function netFromLines(
     (s, l) => s + (Number(l.income) || 0) - (Number(l.expense) || 0),
     0
   )
-}
-
-/**
- * Sum of (income − expense) per `cash_report_id` from flat line rows (e.g. one Supabase query).
- */
-export function lineNetByCashReportId(
-  lines: ReadonlyArray<{
-    cash_report_id: string
-    income?: number | null
-    expense?: number | null
-  }>
-): Map<string, number> {
-  const map = new Map<string, number>()
-  for (const l of lines) {
-    const id = l.cash_report_id
-    const delta = (Number(l.income) || 0) - (Number(l.expense) || 0)
-    map.set(id, (map.get(id) ?? 0) + delta)
-  }
-  return map
 }
 
 /** Closing balance for a report = opening + net from lines. */

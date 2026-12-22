@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireUser } from '@/lib/api-auth'
-import { cache, generateCacheKey } from '@/lib/cache'
-import { aggregateAnalyticsByPeriod } from '@/lib/analytics-aggregation'
 import {
   aggregateFinancialByDate,
   buildOperatingCosts,
@@ -49,23 +47,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'No venues assigned to this account' }, { status: 403 })
     }
 
-    let effectiveVenueId: string | null = venueId || null
+    const effectiveVenueId: string | null = venueId || null
     if (effectiveVenueId && scopedVenueIds && !scopedVenueIds.includes(effectiveVenueId)) {
       return NextResponse.json({ error: 'Access denied for this venue' }, { status: 403 })
     }
 
     const startStr = toDateOnly(startDate)
     const endStr = toDateOnly(endDate)
-
-    const cacheKey = generateCacheKey('financial-report-v3', {
-      startDate: startStr,
-      endDate: endStr,
-      userId: user.id,
-      venueId: effectiveVenueId || (scopedVenueIds ? scopedVenueIds.join(',') : 'all'),
-    })
-
-    const cached = cache.get(cacheKey)
-    if (cached) return NextResponse.json(cached)
 
     const PAGE = 1000
     let offset = 0
@@ -79,6 +67,7 @@ export async function POST(request: NextRequest) {
         .lte('for_date', endStr)
         .eq('status', 'approved')
         .order('for_date')
+        .order('id')
         .range(offset, offset + PAGE - 1)
 
       if (effectiveVenueId) {
@@ -98,16 +87,16 @@ export async function POST(request: NextRequest) {
     const reportIds = reports.map((r) => r.id)
     const extrasByReport = new Map<
       string,
-      { tableWithdrawals: number; serviceKwotowy: number; representacja1: number }
+      { serviceKwotowy: number; representacja1: number }
     >()
 
     for (const id of reportIds) {
-      extrasByReport.set(id, { tableWithdrawals: 0, serviceKwotowy: 0, representacja1: 0 })
+      extrasByReport.set(id, { serviceKwotowy: 0, representacja1: 0 })
     }
 
     const loadExtras = async (
-      table: 'report_withdrawals' | 'report_service_kwotowy' | 'report_representacja_1',
-      field: 'tableWithdrawals' | 'serviceKwotowy' | 'representacja1'
+      table: 'report_service_kwotowy' | 'report_representacja_1',
+      field: 'serviceKwotowy' | 'representacja1'
     ) => {
       if (!reportIds.length) return
       const CHUNK = 200
@@ -126,7 +115,6 @@ export async function POST(request: NextRequest) {
     }
 
     await Promise.all([
-      loadExtras('report_withdrawals', 'tableWithdrawals'),
       loadExtras('report_service_kwotowy', 'serviceKwotowy'),
       loadExtras('report_representacja_1', 'representacja1'),
     ])
@@ -238,7 +226,7 @@ export async function POST(request: NextRequest) {
     }
     const { count: pendingReports } = await pendingReportsQuery
 
-    let cashReportSummary = {
+    const cashReportSummary = {
       reportCount: 0,
       totalOpening: 0,
       totalClosing: 0,
@@ -247,73 +235,47 @@ export async function POST(request: NextRequest) {
       netMovement: 0,
     }
 
-    let cashQ = admin
-      .from('cash_reports')
-      .select('id, cash_from_previous_day')
-      .gte('for_date', startStr)
-      .lte('for_date', endStr)
+    // Lines are fetched inside their report: a flat query over all lines would be
+    // cut off at the API's 1,000-row limit and give wrong totals without an error.
+    for (let from = 0; ; from += PAGE) {
+      let cashQuery = admin
+        .from('cash_reports')
+        .select('id, cash_from_previous_day, cash_report_lines(income, expense)')
+        .gte('for_date', startStr)
+        .lte('for_date', endStr)
+        .order('id')
+        .range(from, from + PAGE - 1)
+      if (effectiveVenueId) {
+        cashQuery = cashQuery.eq('venue_id', effectiveVenueId)
+      } else if (scopedVenueIds) {
+        cashQuery = cashQuery.in('venue_id', scopedVenueIds)
+      }
+      const { data: cashReports, error: cashError } = await cashQuery
+      if (cashError) throw cashError
 
-    if (effectiveVenueId) {
-      cashQ = cashQ.eq('venue_id', effectiveVenueId)
-    } else if (scopedVenueIds) {
-      cashQ = cashQ.in('venue_id', scopedVenueIds)
+      for (const report of cashReports ?? []) {
+        const opening = Number(report.cash_from_previous_day) || 0
+        cashReportSummary.reportCount += 1
+        cashReportSummary.totalOpening += opening
+        cashReportSummary.totalClosing += opening + netFromLines(report.cash_report_lines)
+        for (const line of report.cash_report_lines) {
+          cashReportSummary.totalIncome += Number(line.income) || 0
+          cashReportSummary.totalExpense += Number(line.expense) || 0
+        }
+      }
+      if ((cashReports?.length ?? 0) < PAGE) break
     }
+    cashReportSummary.netMovement =
+      cashReportSummary.totalIncome - cashReportSummary.totalExpense
 
-    const { data: cashReports } = await cashQ
-    const cashIds = (cashReports ?? []).map((r) => r.id)
-
-    if (cashIds.length > 0) {
-      const { data: lines } = await admin
-        .from('cash_report_lines')
-        .select('cash_report_id, income, expense')
-        .in('cash_report_id', cashIds)
-
-      let totalIncome = 0
-      let totalExpense = 0
-      for (const line of lines ?? []) {
-        totalIncome += Number(line.income) || 0
-        totalExpense += Number(line.expense) || 0
-      }
-
-      let totalOpening = 0
-      let totalClosing = 0
-      for (const cr of cashReports ?? []) {
-        const opening = Number(cr.cash_from_previous_day) || 0
-        const reportLines = (lines ?? []).filter((l) => l.cash_report_id === cr.id)
-        const closing = opening + netFromLines(reportLines)
-        totalOpening += opening
-        totalClosing += closing
-      }
-
-      cashReportSummary = {
-        reportCount: cashIds.length,
-        totalOpening,
-        totalClosing,
-        totalIncome,
-        totalExpense,
-        netMovement: totalIncome - totalExpense,
-      }
-    }
-
-    const daysWithData = dailyFinancial.filter((d) => d.grossRevenue > 0).length || 1
-
-    const legacyDaily = dailyFinancial.map((d) => ({
-      date: d.date,
-      gross_sales: d.grossSales,
-      gross_revenue: d.grossRevenue,
-      net_revenue: d.netRevenue,
-      withdrawals: d.tableWithdrawals + d.lineWithdrawals,
-      todays_cash: d.todaysCash,
-      tips: 0,
-      voids: 0,
-      loss: 0,
-    }))
+    const activeDays = dailyFinancial.filter((d) => d.grossRevenue > 0).length
+    const daysWithData = activeDays || 1 // divisor for the averages
 
     const result = {
       periodStart: startStr,
       periodEnd: endStr,
-      daysInRange: legacyDaily.length,
-      daysWithReportData: daysWithData,
+      daysInRange: dailyFinancial.length,
+      daysWithReportData: activeDays,
       totalReports: totalReports ?? 0,
       approvedReports: summary.reportCount,
       pendingReports: pendingReports ?? 0,
@@ -331,27 +293,8 @@ export async function POST(request: NextRequest) {
       weeklyFinancial,
       monthlyFinancial,
       cashReportSummary,
-      // legacy fields for any older consumers
-      totalGrossSales: summary.grossSales,
-      totalGrossRevenue: summary.grossRevenue,
-      totalNetRevenue: summary.netRevenue,
-      totalWithdrawals: summary.tableWithdrawals + summary.lineWithdrawals,
-      totalTodaysCash: summary.todaysCash,
-      dailyData: legacyDaily,
-      weeklyData: aggregateAnalyticsByPeriod(legacyDaily, 'weekly'),
-      monthlyData: aggregateAnalyticsByPeriod(legacyDaily, 'monthly'),
-      venueBreakdown: venueFinancial.map((v) => ({
-        venueId: v.venueId,
-        venueName: v.venueName,
-        totalGrossSales: v.grossSales,
-        totalGrossRevenue: v.grossRevenue,
-        totalNetRevenue: v.netRevenue,
-        totalReports: v.reportCount,
-        approvedReports: v.reportCount,
-      })),
     }
 
-    cache.set(cacheKey, result, 5 * 60 * 1000)
     return NextResponse.json(result)
   } catch (error: unknown) {
     console.error('Error fetching financial report:', error)

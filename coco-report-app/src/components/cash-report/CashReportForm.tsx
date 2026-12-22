@@ -10,17 +10,30 @@ import {
   fetchOpeningCashForNewReport,
   netFromLines,
 } from '@/lib/cash-report'
-import { venueEmailFromName, fetchVenueNameById } from '@/lib/report-notifications'
+import { APP_URL } from '@/lib/app-url'
+import { escapeHtml } from '@/lib/html'
+import { formatPln as formatMoney, parseMoney } from '@/lib/money'
+import { requestVenueEmail, saveErrorMessage } from '@/lib/notify-client'
+import { replaceLines } from '@/lib/replace-lines'
 import { filterVenuesForUser } from '@/lib/venue-access'
-import { formatPln } from '@/lib/money'
+import Notice from '@/components/ui/Notice'
+import Spinner from '@/components/ui/Spinner'
 
-export type LineDraft = {
+/** Amounts stay as typed text so partial input like "12," is not rewritten while typing. */
+type LineDraft = {
   id: string
   document_number: string
   details: string
-  income: number
-  expense: number
+  income: string
+  expense: string
 }
+
+const toText = (value: unknown) => (Number(value) ? String(value) : '')
+
+const toAmounts = (line: LineDraft) => ({
+  income: parseMoney(line.income) || 0,
+  expense: parseMoney(line.expense) || 0,
+})
 
 interface CashReportFormProps {
   user: User
@@ -32,27 +45,9 @@ function newLine(): LineDraft {
     id: crypto.randomUUID(),
     document_number: '',
     details: '',
-    income: 0,
-    expense: 0,
+    income: '',
+    expense: '',
   }
-}
-
-const formatMoney = formatPln
-
-/** Parse income/expense field; supports comma decimals; empty → 0 */
-function parseMoneyInput(raw: string): number {
-  const t = raw.trim().replace(',', '.')
-  if (t === '' || t === '-' || t === '.' || t === '-.') return 0
-  const n = parseFloat(t)
-  return Number.isFinite(n) ? n : 0
-}
-
-function escapeHtml(s: string) {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
 }
 
 export default function CashReportForm({ user, reportId }: CashReportFormProps) {
@@ -61,6 +56,8 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
 
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  // Set once the report row exists, so a retry after a partial failure updates it
+  const [savedId, setSavedId] = useState(reportId)
   const [error, setError] = useState<string | null>(null)
 
   const [venues, setVenues] = useState<Venue[]>([])
@@ -83,12 +80,6 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
       if (re) throw re
       if (!report) throw new Error('Report not found')
 
-      const joinedVenue = report.venues as { name: string } | null
-      setVenueId(report.venue_id)
-      setVenueName(joinedVenue?.name ?? '')
-      setForDate(report.for_date)
-      setCashFromPrevious(Number(report.cash_from_previous_day) || 0)
-
       const { data: lineRows, error: le } = await supabase
         .from('cash_report_lines')
         .select('*')
@@ -97,14 +88,22 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
 
       if (le) throw le
 
+      // Fill the form only once everything has loaded: saving replaces the lines, so a
+      // half-loaded form must stay unsaveable (it has no venue)
+      const joinedVenue = report.venues as { name: string } | null
+      setVenueId(report.venue_id)
+      setVenueName(joinedVenue?.name ?? '')
+      setForDate(report.for_date)
+      setCashFromPrevious(Number(report.cash_from_previous_day) || 0)
+
       if (lineRows?.length) {
         setLines(
           lineRows.map((l: CashReportLine) => ({
             id: l.id,
             document_number: l.document_number ?? '',
             details: l.details ?? '',
-            income: Number(l.income) || 0,
-            expense: Number(l.expense) || 0,
+            income: toText(l.income),
+            expense: toText(l.expense),
           }))
         )
       } else {
@@ -118,11 +117,6 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
   }, [reportId])
 
   useEffect(() => {
-    if (!supabase) {
-      setLoading(false)
-      setError('Supabase client is not available')
-      return
-    }
     ;(async () => {
       try {
         if (reportId) {
@@ -147,10 +141,10 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
         setLoading(false)
       }
     })()
-  }, [reportId, loadReport])
+  }, [reportId, loadReport, user])
 
   useEffect(() => {
-    if (!supabase || isEdit || !venueId || !forDate) return
+    if (isEdit || !venueId || !forDate) return
     let cancelled = false
     ;(async () => {
       try {
@@ -166,11 +160,12 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
     return () => {
       cancelled = true
     }
-  }, [supabase, isEdit, venueId, forDate])
+  }, [isEdit, venueId, forDate])
 
   // Recomputed every render so closing cash tracks every line edit immediately
-  const netMovement = netFromLines(lines)
-  const closing = closingCash(cashFromPrevious, lines)
+  const amounts = lines.map(toAmounts)
+  const netMovement = netFromLines(amounts)
+  const closing = closingCash(cashFromPrevious, amounts)
 
   const updateLine = (id: string, patch: Partial<LineDraft>) => {
     setLines((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)))
@@ -185,9 +180,12 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
   }
 
   const handleSave = async () => {
-    if (!supabase) return
     if (!venueId || !forDate) {
       setError(!venueId ? 'Select a venue' : 'Select a date')
+      return
+    }
+    if (lines.some((l) => Number.isNaN(parseMoney(l.income)) || Number.isNaN(parseMoney(l.expense)))) {
+      setError('Some amounts are not valid numbers. They are outlined in red.')
       return
     }
 
@@ -201,167 +199,87 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
         updated_at: new Date().toISOString(),
       }
 
-      let savedId: string
+      const query = savedId
+        ? supabase.from('cash_reports').update(payload).eq('id', savedId)
+        : supabase.from('cash_reports').insert({ ...payload, created_by: user.id })
+      const { data: report, error: saveError } = await query.select('id').single()
+      if (saveError) throw saveError
+      setSavedId(report.id)
 
-      if (isEdit && reportId) {
-        const { error: ue } = await supabase
-          .from('cash_reports')
-          .update(payload)
-          .eq('id', reportId)
-        if (ue) throw ue
-
-        const { error: de } = await supabase
-          .from('cash_report_lines')
-          .delete()
-          .eq('cash_report_id', reportId)
-        if (de) throw de
-
-        const inserts = lines.map((l, i) => ({
-          cash_report_id: reportId,
+      await replaceLines(
+        supabase,
+        'cash_report_lines',
+        'cash_report_id',
+        report.id,
+        lines.map((l, i) => ({
           sort_order: i,
           document_number: l.document_number.trim() || null,
           details: l.details.trim() || null,
-          income: Number(l.income) || 0,
-          expense: Number(l.expense) || 0,
+          ...toAmounts(l),
         }))
-        const { error: ie } = await supabase.from('cash_report_lines').insert(inserts)
-        if (ie) throw ie
-        savedId = reportId
-      } else {
-        const { data: created, error: ce } = await supabase
-          .from('cash_reports')
-          .insert({
-            ...payload,
-            created_by: user.id,
-          })
-          .select('id')
-          .single()
-        if (ce) throw ce
-        if (!created?.id) throw new Error('No report id returned')
+      )
 
-        const inserts = lines.map((l, i) => ({
-          cash_report_id: created.id,
-          sort_order: i,
-          document_number: l.document_number.trim() || null,
-          details: l.details.trim() || null,
-          income: Number(l.income) || 0,
-          expense: Number(l.expense) || 0,
-        }))
-        const { error: ie } = await supabase.from('cash_report_lines').insert(inserts)
-        if (ie) throw ie
-        savedId = created.id
-      }
+      const action = isEdit ? 'Updated' : 'Created'
+      const subject = `Cash Report ${action} - ${venueName} - ${forDate}`
 
-      // Notify admins / owners (same distribution as EOD reports)
-      try {
-        const resolvedVenueName = await fetchVenueNameById(supabase, venueId)
+      const rowsHtml = lines
+        .map(
+          (l, i) =>
+            `<tr>
+              <td style="padding:8px;border:1px solid #ddd;">${i + 1}</td>
+              <td style="padding:8px;border:1px solid #ddd;">${escapeHtml(l.document_number || '—')}</td>
+              <td style="padding:8px;border:1px solid #ddd;">${escapeHtml(l.details || '—')}</td>
+              <td style="padding:8px;border:1px solid #ddd;text-align:right;">${formatMoney(toAmounts(l).income)}</td>
+              <td style="padding:8px;border:1px solid #ddd;text-align:right;">${formatMoney(toAmounts(l).expense)}</td>
+            </tr>`
+        )
+        .join('')
 
-        const action = isEdit ? 'Updated' : 'Created'
-        const subject = `Cash Report ${action} - ${resolvedVenueName} - ${forDate}`
-        const closing = closingCash(cashFromPrevious, lines)
+      const html = `
+        <h2>Cash Report ${action}</h2>
+        <p><strong>Venue:</strong> ${escapeHtml(venueName)}</p>
+        <p><strong>Date:</strong> ${forDate}</p>
+        <p><strong>${action} by:</strong> ${escapeHtml(user.display_name || user.email)}</p>
+        <p><strong>Cash from previous day:</strong> ${formatMoney(cashFromPrevious)}</p>
 
-        const rowsHtml = lines
-          .map(
-            (l, i) =>
-              `<tr>
-                <td style="padding:8px;border:1px solid #ddd;">${i + 1}</td>
-                <td style="padding:8px;border:1px solid #ddd;">${escapeHtml(l.document_number || '—')}</td>
-                <td style="padding:8px;border:1px solid #ddd;">${escapeHtml(l.details || '—')}</td>
-                <td style="padding:8px;border:1px solid #ddd;text-align:right;">${formatMoney(Number(l.income) || 0)}</td>
-                <td style="padding:8px;border:1px solid #ddd;text-align:right;">${formatMoney(Number(l.expense) || 0)}</td>
-              </tr>`
-          )
-          .join('')
+        <h3>Line items</h3>
+        <table style="border-collapse:collapse;width:100%;max-width:720px;">
+          <thead>
+            <tr style="background:#f3f4f6;">
+              <th style="padding:8px;border:1px solid #ddd;text-align:left;">#</th>
+              <th style="padding:8px;border:1px solid #ddd;text-align:left;">Document no.</th>
+              <th style="padding:8px;border:1px solid #ddd;text-align:left;">Details</th>
+              <th style="padding:8px;border:1px solid #ddd;text-align:right;">Income</th>
+              <th style="padding:8px;border:1px solid #ddd;text-align:right;">Expense</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
 
-        const html = `
-          <h2>Cash Report ${action}</h2>
-          <p><strong>Venue:</strong> ${escapeHtml(resolvedVenueName)}</p>
-          <p><strong>Date:</strong> ${forDate}</p>
-          <p><strong>${action} by:</strong> ${escapeHtml(user.display_name || user.email)}</p>
-          <p><strong>Cash from previous day:</strong> ${formatMoney(cashFromPrevious)}</p>
+        <p style="margin-top:16px;"><strong>Closing cash:</strong> ${formatMoney(closing)}</p>
+        <p style="font-size:13px;color:#374151;">Opening cash plus total income minus total expenses from the line items.</p>
 
-          <h3>Line items</h3>
-          <table style="border-collapse:collapse;width:100%;max-width:720px;">
-            <thead>
-              <tr style="background:#f3f4f6;">
-                <th style="padding:8px;border:1px solid #ddd;text-align:left;">#</th>
-                <th style="padding:8px;border:1px solid #ddd;text-align:left;">Document no.</th>
-                <th style="padding:8px;border:1px solid #ddd;text-align:left;">Details</th>
-                <th style="padding:8px;border:1px solid #ddd;text-align:right;">Income</th>
-                <th style="padding:8px;border:1px solid #ddd;text-align:right;">Expense</th>
-              </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-          </table>
+        <p style="margin-top:16px;font-size:14px;">
+          <a href="${APP_URL}/cash-report/${report.id}" target="_blank">View cash report</a>
+        </p>
+      `
 
-          <p style="margin-top:16px;"><strong>Closing cash:</strong> ${formatMoney(closing)}</p>
-          <p style="font-size:13px;color:#374151;">Opening cash plus total income minus total expenses from the line items.</p>
-
-          <p style="margin-top:16px;font-size:14px;">
-            <a href="https://coco-report-app.vercel.app/cash-report/${savedId}" target="_blank">View cash report</a>
-          </p>
-        `
-
-        // Recipients resolved server-side (avoids RLS blocking staff/non-admin lookups)
-        const { data: sessionData } = await supabase.auth.getSession()
-        const accessToken = sessionData.session?.access_token
-        const emailResponse = await fetch('/api/reports/notify-venue', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-          },
-          body: JSON.stringify({
-            venueId,
-            subject,
-            html,
-            fromName: venueEmailFromName(resolvedVenueName),
-          }),
-        })
-        const emailResult = await emailResponse.json()
-        if (emailResponse.ok) {
-          console.log('Cash report email:', emailResult.message, emailResult.recipients)
-        } else {
-          console.error('Cash report email failed:', emailResult)
-        }
-      } catch (emailErr) {
-        console.error('Cash report email error:', emailErr)
-      }
-
-      router.push('/cash-report')
-      router.refresh()
+      const emailed = await requestVenueEmail(venueId, subject, html)
+      router.push(`/cash-report?saved=${emailed ? '1' : 'no-email'}`)
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : 'Save failed (duplicate date for venue?)'
-      setError(msg)
-    } finally {
+      console.error('Error saving cash report:', err)
+      setError(saveErrorMessage(err))
       setSaving(false)
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-10 w-10 border-2 border-emerald-600 border-t-transparent" />
-      </div>
-    )
-  }
+  if (loading) return <Spinner />
 
   return (
     <div className="bg-white shadow sm:rounded-lg border border-gray-200">
       <div className="px-4 py-5 sm:p-6 space-y-6">
-        {error && (
-          <div className="rounded-md bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-800">
-            {error}
-          </div>
-        )}
 
         <div className="max-w-md space-y-4">
-          <p className="text-sm text-gray-600">
-            Cash income and expenses by document. Opening cash carries from the previous report for
-            the selected venue.
-          </p>
-
           {isEdit ? (
             <div>
               <span className="block text-sm font-medium text-gray-700">Venue</span>
@@ -427,9 +345,10 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
         <div>
           <h3 className="text-lg font-medium text-gray-900 mb-3">Income &amp; expenses</h3>
 
-          <div className="overflow-x-auto -mx-4 sm:mx-0 border border-gray-200 rounded-lg">
-            <table className="min-w-full divide-y divide-gray-200">
-              <thead className="bg-gray-50">
+          <div className="border border-gray-200 rounded-lg sm:overflow-x-auto">
+            {/* Each row becomes a small card on phones so the amounts are never off-screen */}
+            <table className="block sm:table min-w-full divide-y divide-gray-200">
+              <thead className="hidden sm:table-header-group bg-gray-50">
                 <tr>
                   <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">
                     Doc. no.
@@ -446,10 +365,11 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
                   <th className="px-2 py-2 w-10" />
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-200 bg-white">
-                {lines.map((line) => (
-                  <tr key={line.id}>
+              <tbody className="block sm:table-row-group divide-y divide-gray-200 bg-white">
+                {lines.map((line, index) => (
+                  <tr key={line.id} className="grid grid-cols-2 py-1 sm:table-row">
                     <td className="px-3 py-2 align-top">
+                      <span className="mb-1 block text-xs text-gray-500 sm:hidden">Doc. no.</span>
                       <input
                         type="text"
                         value={line.document_number}
@@ -458,54 +378,53 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
                         }
                         className="block w-full min-w-[7rem] rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
                         placeholder="Optional"
+                        aria-label={`Row ${index + 1} document number`}
                       />
                     </td>
-                    <td className="px-3 py-2 align-top">
+                    <td className="px-3 py-2 align-top order-1 col-span-2">
+                      <span className="mb-1 block text-xs text-gray-500 sm:hidden">Details</span>
                       <textarea
                         value={line.details}
                         onChange={(e) => updateLine(line.id, { details: e.target.value })}
                         rows={2}
                         className="block w-full min-w-[10rem] rounded border border-gray-300 px-2 py-1.5 text-sm text-gray-900"
                         placeholder="Description"
+                        aria-label={`Row ${index + 1} details`}
                       />
                     </td>
-                    <td className="px-3 py-2 align-top">
+                    <td className="px-3 py-2 align-top order-1">
+                      <span className="mb-1 block text-xs text-gray-500 sm:hidden">Income</span>
                       <input
-                        type="number"
-                        step="0.01"
-                        min="0"
+                        type="text"
                         inputMode="decimal"
-                        value={line.income || ''}
-                        onChange={(e) =>
-                          updateLine(line.id, {
-                            income: parseMoneyInput(e.target.value),
-                          })
-                        }
-                        className="block w-full rounded border border-gray-300 px-2 py-1.5 text-sm text-right text-gray-900 tabular-nums"
+                        placeholder="0.00"
+                        aria-label={`Row ${index + 1} income`}
+                        aria-invalid={Number.isNaN(parseMoney(line.income))}
+                        value={line.income}
+                        onChange={(e) => updateLine(line.id, { income: e.target.value })}
+                        className="block w-full min-w-[6rem] rounded border border-gray-300 px-2 py-1.5 text-base sm:text-sm text-right text-gray-900 tabular-nums aria-invalid:border-red-500"
                       />
                     </td>
-                    <td className="px-3 py-2 align-top">
+                    <td className="px-3 py-2 align-top order-1">
+                      <span className="mb-1 block text-xs text-gray-500 sm:hidden">Expense</span>
                       <input
-                        type="number"
-                        step="0.01"
-                        min="0"
+                        type="text"
                         inputMode="decimal"
-                        value={line.expense || ''}
-                        onChange={(e) =>
-                          updateLine(line.id, {
-                            expense: parseMoneyInput(e.target.value),
-                          })
-                        }
-                        className="block w-full rounded border border-gray-300 px-2 py-1.5 text-sm text-right text-gray-900 tabular-nums"
+                        placeholder="0.00"
+                        aria-label={`Row ${index + 1} expense`}
+                        aria-invalid={Number.isNaN(parseMoney(line.expense))}
+                        value={line.expense}
+                        onChange={(e) => updateLine(line.id, { expense: e.target.value })}
+                        className="block w-full min-w-[6rem] rounded border border-gray-300 px-2 py-1.5 text-base sm:text-sm text-right text-gray-900 tabular-nums aria-invalid:border-red-500"
                       />
                     </td>
-                    <td className="px-1 py-2 align-top text-center">
+                    <td className="px-1 py-2 align-top text-right sm:text-center">
                       <button
                         type="button"
                         onClick={() => removeRow(line.id)}
                         disabled={lines.length <= 1}
-                        className="text-red-600 hover:text-red-800 disabled:opacity-30 text-sm"
-                        title="Remove row"
+                        className="text-red-600 hover:text-red-800 disabled:opacity-30 p-2 text-lg leading-none"
+                        aria-label="Remove row"
                       >
                         ×
                       </button>
@@ -544,7 +463,7 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
             <div className="flex justify-between gap-4 tabular-nums">
               <dt className="text-emerald-800">Net from lines (Σ income − Σ expense)</dt>
               <dd
-                className={`font-medium ${
+                className={`whitespace-nowrap font-medium ${
                   netMovement >= 0 ? 'text-emerald-800' : 'text-red-700'
                 }`}
               >
@@ -558,6 +477,8 @@ export default function CashReportForm({ user, reportId }: CashReportFormProps) 
             </div>
           </dl>
         </div>
+
+        {error && <Notice tone="error">{error}</Notice>}
 
         <div className="flex justify-end gap-3">
           <button

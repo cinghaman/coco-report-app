@@ -1,6 +1,7 @@
 # Coco Sales System – Review Report
 
 **Date:** 2025-01-29  
+**Note:** Historical review. The two admin user screens and create routes it describes are now one: `/admin` and `/api/admin/users`.  
 **Scope:** Login, user add, admin role, location assignment, reports, Supabase implementation.
 
 ---

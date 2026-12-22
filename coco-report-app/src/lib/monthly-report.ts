@@ -1,3 +1,5 @@
+import { APP_URL } from '@/lib/app-url'
+import { escapeHtml } from '@/lib/html'
 import { endOfMonth, format, parseISO, startOfMonth, subMonths } from 'date-fns'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
@@ -76,6 +78,7 @@ export async function loadVenueMonthTotals(
       .gte('for_date', start)
       .lte('for_date', end)
       .order('for_date')
+      .order('id')
       .range(offset, offset + PAGE - 1)
 
     if (error) throw error
@@ -87,16 +90,16 @@ export async function loadVenueMonthTotals(
 
   const extrasByReport = new Map<
     string,
-    { tableWithdrawals: number; serviceKwotowy: number; representacja1: number }
+    { serviceKwotowy: number; representacja1: number }
   >()
   for (const r of reports) {
-    extrasByReport.set(r.id, { tableWithdrawals: 0, serviceKwotowy: 0, representacja1: 0 })
+    extrasByReport.set(r.id, { serviceKwotowy: 0, representacja1: 0 })
   }
 
   const reportIds = reports.map((r) => r.id)
   const loadExtras = async (
-    table: 'report_withdrawals' | 'report_service_kwotowy' | 'report_representacja_1',
-    field: 'tableWithdrawals' | 'serviceKwotowy' | 'representacja1'
+    table: 'report_service_kwotowy' | 'report_representacja_1',
+    field: 'serviceKwotowy' | 'representacja1'
   ) => {
     if (!reportIds.length) return
     const CHUNK = 200
@@ -112,7 +115,6 @@ export async function loadVenueMonthTotals(
   }
 
   await Promise.all([
-    loadExtras('report_withdrawals', 'tableWithdrawals'),
     loadExtras('report_service_kwotowy', 'serviceKwotowy'),
     loadExtras('report_representacja_1', 'representacja1'),
   ])
@@ -156,8 +158,8 @@ export function buildMonthlyMomMetrics(
     momMetric("Today's cash (sum)", current.todaysCash, previous.todaysCash),
     momMetric(
       'Withdrawals',
-      current.tableWithdrawals + current.lineWithdrawals,
-      previous.tableWithdrawals + previous.lineWithdrawals
+      current.withdrawals,
+      previous.withdrawals
     ),
     momMetric('Service (Kwotowy)', current.serviceKwotowy, previous.serviceKwotowy),
     momMetric('Service (10%)', current.service10Percent, previous.service10Percent),
@@ -179,14 +181,6 @@ function changeColor(pct: number | null): string {
   return pct > 0 ? '#15803d' : '#b91c1c'
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
 export function buildMonthlyReportEmailHtml(params: {
   venueName: string
   monthLabel: string
@@ -196,7 +190,7 @@ export function buildMonthlyReportEmailHtml(params: {
   appUrl?: string
 }): string {
   const { venueName, monthLabel, priorMonthLabel, current, previous } = params
-  const appUrl = params.appUrl || 'https://coco-report-app.vercel.app'
+  const appUrl = params.appUrl || APP_URL
   const metrics = buildMonthlyMomMetrics(current, previous)
   const safeVenue = escapeHtml(venueName)
   const safeMonth = escapeHtml(monthLabel)
