@@ -1,14 +1,46 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { supabaseAdmin } from '@/lib/supabase-admin'
+import { requireUser, type ApiUser } from '@/lib/api-auth'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import Mailgun from 'mailgun.js'
 import FormData from 'form-data'
 import { sendUserCreationEmails, getBaseUrl } from '@/lib/email-user-creation'
+import { isSuperAdminEmail } from '@/lib/super-admin'
 
-export async function GET() {
-  try {
-    if (!supabaseAdmin) {
-      return NextResponse.json({ error: 'Supabase admin client not configured' }, { status: 500 })
+/**
+ * Only owners and super admins may touch owner accounts or grant the owner role.
+ * Super admin accounts can only be changed by a super admin.
+ */
+async function ownerGuard(
+  admin: SupabaseClient,
+  caller: ApiUser,
+  target: { userId?: string; newRole?: string }
+): Promise<NextResponse | null> {
+  if (caller.isSuperAdmin) return null
+  const denied = (error: string) => NextResponse.json({ error }, { status: 403 })
+
+  if (target.newRole === 'owner' && caller.role !== 'owner') {
+    return denied('Only an owner can assign the owner role')
+  }
+  if (target.userId) {
+    const { data } = await admin
+      .from('users')
+      .select('role, email')
+      .eq('id', target.userId)
+      .maybeSingle()
+    if (!data) return NextResponse.json({ error: 'User not found' }, { status: 404 })
+    if (isSuperAdminEmail(data.email)) return denied('This account is protected')
+    if (data.role === 'owner' && caller.role !== 'owner') {
+      return denied('Only an owner can change an owner account')
     }
+  }
+  return null
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const auth = await requireUser(request, ['admin', 'owner'])
+    if (!auth.ok) return auth.response
+    const { admin: supabaseAdmin } = auth
 
     // Get all users from the users table
     const { data: users, error: usersError } = await supabaseAdmin
@@ -22,7 +54,6 @@ export async function GET() {
     const usersWithAuth = await Promise.all(
       users.map(async (user) => {
         try {
-          if (!supabaseAdmin) return user
           const { data: authData } = await supabaseAdmin.auth.admin.getUserById(user.id)
           return {
             ...user,
@@ -48,9 +79,9 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   try {
-    if (!supabaseAdmin) {
-      return NextResponse.json({ error: 'Supabase admin client not configured' }, { status: 500 })
-    }
+    const auth = await requireUser(request, ['admin', 'owner'])
+    if (!auth.ok) return auth.response
+    const { admin: supabaseAdmin, user: caller } = auth
 
     const { email, password, display_name, role, venue_ids } = await request.json()
 
@@ -63,6 +94,9 @@ export async function POST(request: NextRequest) {
 
     const validRoles = ['staff', 'admin', 'owner']
     const userRole = validRoles.includes(role) ? role : 'staff'
+
+    const denied = await ownerGuard(supabaseAdmin, caller, { newRole: userRole })
+    if (denied) return denied
 
     // Create auth user (handle_new_user trigger inserts into users)
     const { data: authData, error: authError } = await supabaseAdmin.auth.admin.createUser({
@@ -106,7 +140,7 @@ export async function POST(request: NextRequest) {
     if (fetchError) throw fetchError
 
     const baseUrl = getBaseUrl(request)
-    const { data: adminUsers } = await supabaseAdmin!
+    const { data: adminUsers } = await supabaseAdmin
       .from('users')
       .select('email')
       .in('role', ['admin', 'owner'])
@@ -118,7 +152,7 @@ export async function POST(request: NextRequest) {
       email,
       password,
       role: userRole,
-      createdBy: 'Admin',
+      createdBy: caller.email,
       baseUrl,
       adminEmails,
     })
@@ -142,9 +176,9 @@ export async function POST(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    if (!supabaseAdmin) {
-      return NextResponse.json({ error: 'Supabase admin client not configured' }, { status: 500 })
-    }
+    const auth = await requireUser(request, ['admin', 'owner'])
+    if (!auth.ok) return auth.response
+    const { admin: supabaseAdmin, user: caller } = auth
 
     const { userId, display_name, role, venue_ids, password } = await request.json()
 
@@ -154,6 +188,13 @@ export async function PUT(request: NextRequest) {
         { status: 400 }
       )
     }
+
+    if (role !== undefined && !['staff', 'admin', 'owner'].includes(role)) {
+      return NextResponse.json({ error: 'Invalid role' }, { status: 400 })
+    }
+
+    const denied = await ownerGuard(supabaseAdmin, caller, { userId, newRole: role })
+    if (denied) return denied
 
     // Update user profile
     const updateData: Record<string, unknown> = {}
@@ -191,9 +232,9 @@ export async function PUT(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    if (!supabaseAdmin) {
-      return NextResponse.json({ error: 'Supabase admin client not configured' }, { status: 500 })
-    }
+    const auth = await requireUser(request, ['admin', 'owner'])
+    if (!auth.ok) return auth.response
+    const { admin: supabaseAdmin, user: caller } = auth
 
     const { searchParams } = new URL(request.url)
     const userId = searchParams.get('userId')
@@ -204,6 +245,13 @@ export async function DELETE(request: NextRequest) {
         { status: 400 }
       )
     }
+
+    if (userId === caller.id) {
+      return NextResponse.json({ error: 'You cannot delete your own account' }, { status: 400 })
+    }
+
+    const denied = await ownerGuard(supabaseAdmin, caller, { userId })
+    if (denied) return denied
 
     // Get user info before deletion for email notification
     const { data: userToDelete, error: fetchError } = await supabaseAdmin
@@ -216,9 +264,7 @@ export async function DELETE(request: NextRequest) {
       console.error('Error fetching user to delete:', fetchError)
     }
 
-    // Get current admin info from request (if available)
-    // For now, we'll use 'System' as the deleter since this is an admin endpoint
-    const deletedBy = 'Admin'
+    const deletedBy = caller.email
 
     // BEFORE deleting the user, transfer all their reports to an admin
     // Find all reports created by this user (only those still owned by this user)

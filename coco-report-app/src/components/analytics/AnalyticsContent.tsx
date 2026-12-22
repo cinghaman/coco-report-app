@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo } from 'react'
 import type { User, Venue } from '@/lib/supabase'
+import { authFetch } from '@/lib/auth-fetch'
 import { supabase } from '@/lib/supabase'
 import { format, parseISO } from 'date-fns'
 import {
@@ -216,14 +217,12 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
         return
       }
 
-      const response = await fetch('/api/analytics', {
+      const response = await authFetch('/api/analytics', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           startDate: format(startDate, 'yyyy-MM-dd'),
           endDate: format(endDate, 'yyyy-MM-dd'),
-          userId: user.id,
-          userRole: user.role,
           venueId: selectedVenueId === 'all' ? null : selectedVenueId,
         }),
       })
@@ -293,7 +292,7 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
     setSendingMonthly(true)
     setMonthlyNotice(null)
     try {
-      const response = await fetch('/api/cron/monthly-reports', {
+      const response = await authFetch('/api/cron/monthly-reports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

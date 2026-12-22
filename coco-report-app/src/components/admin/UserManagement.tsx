@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
+import { authFetch } from '@/lib/auth-fetch'
 import type { User, Venue, UserRole } from '@/lib/supabase'
 
 interface UserManagementProps {
@@ -62,7 +63,7 @@ export default function UserManagement({ user }: UserManagementProps) {
       setVenues(venuesData || [])
 
       // Fetch users via API
-      const usersResponse = await fetch('/api/admin/users')
+      const usersResponse = await authFetch('/api/admin/users')
       if (!usersResponse.ok) {
         throw new Error('Failed to fetch users')
       }
@@ -82,7 +83,7 @@ export default function UserManagement({ user }: UserManagementProps) {
     setSuccess(null)
 
     try {
-      const response = await fetch('/api/admin/users', {
+      const response = await authFetch('/api/admin/users', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -135,7 +136,7 @@ export default function UserManagement({ user }: UserManagementProps) {
         updateData.password = editUser.password
       }
 
-      const response = await fetch('/api/admin/users', {
+      const response = await authFetch('/api/admin/users', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -164,7 +165,7 @@ export default function UserManagement({ user }: UserManagementProps) {
     }
 
     try {
-      const response = await fetch(`/api/admin/users?userId=${userId}`, {
+      const response = await authFetch(`/api/admin/users?userId=${userId}`, {
         method: 'DELETE',
       })
 

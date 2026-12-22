@@ -208,8 +208,6 @@ coco-report-app/
 
 ### Admin
 - `POST /api/admin/users/create` - Create new user (super admin only)
-- `GET /api/admin/list-users` - List all users
-- `POST /api/admin/reset-passwords` - Reset user passwords
 
 ### Reports
 - `DELETE /api/reports/[id]` - Delete report (admin/owner only)
