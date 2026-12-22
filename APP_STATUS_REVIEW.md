@@ -32,7 +32,7 @@ The Coco Reporting App is a **production-ready** daily reporting system for Coco
 - **Database:** Supabase (PostgreSQL)
 - **Auth:** Supabase Auth with SSR
 - **API:** Next.js API Routes + Supabase REST API
-- **Email:** Resend API
+- **Email:** Mailgun API (EU region)
 - **Storage:** Supabase Storage (for report attachments)
 
 ### Infrastructure
@@ -93,7 +93,7 @@ The Coco Reporting App is a **production-ready** daily reporting system for Coco
 - **User Created:** Admins notified when new users are added
 - **Welcome Emails:** New users receive credentials and setup instructions
 - **Password Reset:** Transactional emails for password recovery
-- **Provider:** Resend API (server-side, no CORS issues)
+- **Provider:** Mailgun API (server-side, no CORS issues)
 
 ---
 
@@ -217,7 +217,6 @@ coco-report-app/
 
 ### Email
 - `POST /api/send-email` - Send email (authenticated)
-- `POST /api/send-email-unauthenticated` - Send email (public, for password reset)
 
 ### Analytics
 - `POST /api/analytics` - Get analytics data
@@ -227,17 +226,21 @@ coco-report-app/
 ## 📧 Email System
 
 ### Configuration
-- **Provider:** Resend API
-- **Required Env Var:** `RESEND_API_KEY`
-- **Optional Env Vars:** `RESEND_FROM_EMAIL`, `RESEND_FROM_NAME`
-- **Default From:** `onboarding@resend.dev` (if not configured)
+- **Provider:** Mailgun API (via `mailgun.js`)
+- **Required Env Var:** `MAILGUN_API_KEY`
+- **Optional Env Vars:** `MAILGUN_DOMAIN`, `MAILGUN_API_URL`, `MAILGUN_FROM_EMAIL`, `MAILGUN_FROM_NAME`
+- **Default From:** `Coco Reporting <postmaster@coco-notifications.info>` (if not configured)
 
 ### Email Types
-1. **Report Created** - Sent to all admins when report is submitted
-2. **Report Deleted** - Sent to all admins when report is deleted
+1. **Report Created** - Sent to the venue's admins/owners when report is submitted
+2. **Report Deleted** - Sent to the venue's admins/owners when report is deleted
 3. **User Created** - Sent to all admins when new user is added
 4. **Welcome Email** - Sent to new users with credentials
 5. **Password Reset** - Sent to users requesting password reset
+6. **Cash Report Saved / Deleted** - Sent to the venue's admins/owners
+7. **Monthly Venue Report** - Sent to the venue's admins/owners on the 1st of each month
+
+See `EMAIL_NOTIFICATIONS_SETUP.md` for the full list.
 
 ### Implementation
 - ✅ Server-side only (no CORS issues)
@@ -257,10 +260,12 @@ coco-report-app/
 - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 - `SUPABASE_SERVICE_ROLE_KEY` (server-side only)
 
-**Resend:**
-- `RESEND_API_KEY` (required)
-- `RESEND_FROM_EMAIL` (optional, defaults to `onboarding@resend.dev`)
-- `RESEND_FROM_NAME` (optional, defaults to `Coco Reporting`)
+**Mailgun:**
+- `MAILGUN_API_KEY` (required)
+- `MAILGUN_DOMAIN` (optional, defaults to `coco-notifications.info`)
+- `MAILGUN_API_URL` (optional, defaults to `https://api.eu.mailgun.net`)
+- `MAILGUN_FROM_EMAIL` (optional, defaults to `postmaster@<MAILGUN_DOMAIN>`)
+- `MAILGUN_FROM_NAME` (optional, defaults to `Coco Reporting`)
 
 ### Deployment Checklist
 - ✅ Environment variables documented (`VERCEL_ENV_SETUP.md`)
@@ -276,7 +281,7 @@ coco-report-app/
 1. **Security Documentation** - Added `wrappers_fdw_stats` RLS issue documentation
 2. **Next.js 16 Updates** - Fixed deprecation warnings (middleware → proxy)
 3. **Security Patches** - Updated Next.js and React for critical CVEs
-4. **Email System** - Migrated from SMTP to Resend API
+4. **Email System** - Migrated from SMTP to Resend API, and later to Mailgun API (see `MAILGUN_MIGRATION.md`)
 5. **Password Reset** - Full password reset flow with transactional emails
 6. **Admin Features** - Report deletion with email notifications
 7. **User Management** - Enhanced user creation with email notifications
@@ -379,7 +384,7 @@ coco-report-app/
 
 ### Immediate Actions
 1. ✅ **DONE:** Security patches applied
-2. ✅ **DONE:** Email system migrated to Resend
+2. ✅ **DONE:** Email system migrated to Mailgun
 3. ✅ **DONE:** Password reset functionality added
 4. ⏳ **TODO:** Fix TypeScript build errors (remove `ignoreBuildErrors`)
 5. ⏳ **TODO:** Move super admin emails to environment variables
