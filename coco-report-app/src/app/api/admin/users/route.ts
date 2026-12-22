@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { requireUser, type ApiUser } from '@/lib/api-auth'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -66,9 +67,9 @@ export async function POST(request: NextRequest) {
     if (!auth.ok) return auth.response
     const { admin, user: caller } = auth
 
-    const { email, password, display_name, role, venue_ids } = await request.json()
+    const { email, display_name, role, venue_ids } = await request.json()
 
-    if (!email || !password || !display_name || !role) {
+    if (!email || !display_name || !role) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 })
     }
     if (!['staff', 'admin', 'owner'].includes(role)) {
@@ -81,7 +82,8 @@ export async function POST(request: NextRequest) {
     // The handle_new_user trigger creates the profile in the same transaction.
     const { data: created, error: authError } = await admin.auth.admin.createUser({
       email,
-      password,
+      // Never shown to anyone: the user chooses their own through the welcome email
+      password: `${randomUUID()}Aa1!`,
       email_confirm: true,
       user_metadata: { full_name: display_name, name: display_name, display_name, role },
     })
@@ -108,7 +110,6 @@ export async function POST(request: NextRequest) {
     const emails = await sendUserCreatedEmails(admin, {
       email,
       displayName: display_name,
-      password,
       role,
       createdBy: caller.email,
     })

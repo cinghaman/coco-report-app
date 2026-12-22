@@ -81,21 +81,22 @@ export default function UserForm({
             className={inputClass}
           />
         </div>
-        <div>
-          <label htmlFor="user-password" className={label}>
-            {initial ? 'New password (leave blank to keep current)' : 'Password'}
-          </label>
-          <input
-            id="user-password"
-            type="password"
-            autoComplete="new-password"
-            required={!initial}
-            minLength={6}
-            value={values.password}
-            onChange={(e) => set({ password: e.target.value })}
-            className={inputClass}
-          />
-        </div>
+        {initial && (
+          <div>
+            <label htmlFor="user-password" className={label}>
+              New password (leave blank to keep current)
+            </label>
+            <input
+              id="user-password"
+              type="password"
+              autoComplete="new-password"
+              minLength={6}
+              value={values.password}
+              onChange={(e) => set({ password: e.target.value })}
+              className={inputClass}
+            />
+          </div>
+        )}
         <div>
           <label htmlFor="user-role" className={label}>Role</label>
           <select
@@ -110,6 +111,12 @@ export default function UserForm({
           </select>
         </div>
       </div>
+
+      {!initial && (
+        <p className="text-sm text-gray-600">
+          They&apos;ll get an email with a link to choose their own password.
+        </p>
+      )}
 
       <fieldset>
         <legend className={label}>Venues</legend>

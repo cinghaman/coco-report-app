@@ -8,7 +8,7 @@ import { supabase } from '@/lib/supabase'
 
 export default function LoginPage() {
   const router = useRouter()
-  const [mode, setMode] = useState<'login' | 'forgot'>('login')
+  const [mode, setMode] = useState<'login' | 'forgot' | 'setup'>('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -16,8 +16,10 @@ export default function LoginPage() {
   const [resetSent, setResetSent] = useState(false)
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has('error')) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- the query string is only readable in the browser
+    const query = new URLSearchParams(window.location.search)
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the query string is only readable in the browser
+    if (query.has('setup')) setMode('setup')
+    if (query.has('error')) {
       setError('That sign-in link is invalid or has expired. Please sign in below.')
     }
     supabase.auth.getSession().then(({ data }) => {
@@ -61,19 +63,22 @@ export default function LoginPage() {
       if (!response.ok) throw new Error()
       setResetSent(true)
     } catch {
-      setError('Could not request a reset link. Please try again.')
+      setError('Could not request a link. Please try again.')
     } finally {
       setBusy(false)
     }
   }
 
-  const forgot = mode === 'forgot'
+  const forgot = mode !== 'login'
+  const setup = mode === 'setup'
 
   return (
     <AuthCard
-      title={forgot ? 'Reset Password' : 'Coco Reporting'}
+      title={setup ? 'Set Your Password' : forgot ? 'Reset Password' : 'Coco Reporting'}
       subtitle={
-        forgot ? "Enter your email and we'll send you a reset link." : 'Sign in to your account'
+        forgot
+          ? `Enter your email and we'll send you a link to ${setup ? 'choose' : 'reset'} your password.`
+          : 'Sign in to your account'
       }
     >
       <form onSubmit={forgot ? handleForgot : handleLogin} className="space-y-4">
@@ -111,12 +116,12 @@ export default function LoginPage() {
         {error && <Notice tone="error">{error}</Notice>}
         {resetSent && (
           <Notice tone="success">
-            If an account exists for this email, a reset link is on its way. Check your inbox.
+            If an account exists for this email, a link is on its way. Check your inbox.
           </Notice>
         )}
 
         <button type="submit" disabled={busy} className={authButton}>
-          {forgot ? (busy ? 'Sending…' : 'Send Reset Link') : busy ? 'Signing in…' : 'Sign in'}
+          {forgot ? (busy ? 'Sending…' : 'Send Link') : busy ? 'Signing in…' : 'Sign in'}
         </button>
         <button
           type="button"

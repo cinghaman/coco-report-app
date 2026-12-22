@@ -71,7 +71,7 @@ All email notifications are now implemented using Mailgun API. This document out
 - **Trigger:** When an admin creates a new user
 - **Recipients:** The newly created user
 - **Location:** `src/app/api/admin/users/route.ts` (POST method)
-- **Content:** Login credentials, password change reminder, login link
+- **Content:** Login email and a link to choose a password (passwords are never emailed)
 
 #### ✅ Account Approved
 - **Trigger:** When an admin approves a pending user
@@ -150,7 +150,7 @@ CRON_SECRET=replace_with_a_long_random_secret
 1. **Admin creates user** → API creates user with `email_confirm: true`
 2. **User profile created** → Automatically approved
 3. **Admins notified** → New user created email
-4. **User receives welcome email** → With credentials and login link
+4. **User receives welcome email** → With a link to choose their password
 
 ---
 

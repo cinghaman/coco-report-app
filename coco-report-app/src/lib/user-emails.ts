@@ -55,7 +55,7 @@ export async function sendApprovedEmail(user: { email: string; displayName?: str
 
 export async function sendUserCreatedEmails(
   admin: SupabaseClient,
-  user: { email: string; displayName: string; password: string; role: string; createdBy: string }
+  user: { email: string; displayName: string; role: string; createdBy: string }
 ) {
   const [adminSent, welcomeSent] = await Promise.all([
     adminRecipients(admin).then((to) =>
@@ -75,13 +75,9 @@ export async function sendUserCreatedEmails(
       'Welcome to Coco Reporting System',
       `<h2>Welcome to Coco Reporting System!</h2>
        <p>Hello ${escapeHtml(user.displayName)},</p>
-       <p>Your account has been created. Your login details:</p>
-       <ul>
-         <li><strong>Email:</strong> ${escapeHtml(user.email)}</li>
-         <li><strong>Password:</strong> ${escapeHtml(user.password)}</li>
-       </ul>
-       <p>Please change your password after your first login, using "Forgot your password?" on the login page.</p>
-       ${button(`${APP_URL}/login`, 'Log In')}
+       <p>Your account has been created. Your login email is <strong>${escapeHtml(user.email)}</strong>.</p>
+       <p>To get started, choose your password: open the page below, enter your email, and we'll send you a link.</p>
+       ${button(`${APP_URL}/login?setup=1`, 'Set Your Password')}
        ${signOff}`
     ),
   ])

@@ -90,7 +90,7 @@ export default function UserManagement({ user }: { user: User }) {
           if (!welcomeSent) {
             await load()
             setForm(null)
-            throw new Error('User created, but the welcome email could not be sent. Give them their password yourself.')
+            throw new Error('User created, but the welcome email could not be sent. Ask them to use “Forgot your password?” on the login page.')
           }
         }, 'User created and welcome email sent.')
     if (ok) setForm(null)

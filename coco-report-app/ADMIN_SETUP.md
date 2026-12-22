@@ -45,7 +45,7 @@ The admin panel allows you to:
 ## User Creation Process
 
 When creating a new user:
-1. Fill in email, password, display name, and role
+1. Fill in email, display name, and role. The user chooses their own password through the welcome email
 2. Select the venues they can access (staff and admins need at least one)
 3. Owners automatically have access to all venues
 4. Users are created with email confirmation already enabled
