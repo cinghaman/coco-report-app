@@ -1,24 +1,15 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { createClientComponentClient } from '@/lib/supabase'
+import { supabase } from '@/lib/supabase'
+import { SUPER_ADMIN_EMAILS } from '@/lib/super-admin'
 import { useRouter } from 'next/navigation'
 
 export default function PendingApprovalPage() {
     const router = useRouter()
     const [email, setEmail] = useState<string>('')
-    const [supabase, setSupabase] = useState<ReturnType<typeof createClientComponentClient> | null>(null)
-
-    // Initialize Supabase client only in browser
-    useEffect(() => {
-        if (typeof window !== 'undefined') {
-            setSupabase(createClientComponentClient())
-        }
-    }, [])
 
     useEffect(() => {
-        if (!supabase) return
-        
         const getUser = async () => {
             const { data: { user } } = await supabase.auth.getUser()
             if (user) {
@@ -28,12 +19,10 @@ export default function PendingApprovalPage() {
             }
         }
         getUser()
-    }, [router, supabase])
+    }, [router])
 
     const handleSignOut = async () => {
-        if (supabase) {
-            await supabase.auth.signOut()
-        }
+        await supabase.auth.signOut()
         router.push('/login')
     }
 
@@ -62,7 +51,7 @@ export default function PendingApprovalPage() {
                     </h1>
 
                     <p className="text-gray-600 mb-6">
-                        Your account ({email}) has been created successfully, but it requires approval from a super administrator before you can access the dashboard.
+                        Your account{email && ` (${email})`} has been created successfully, but it requires approval from a super administrator before you can access the dashboard.
                     </p>
 
                     <div className="bg-blue-50 border border-blue-200 rounded-md p-4 mb-6">
@@ -71,8 +60,9 @@ export default function PendingApprovalPage() {
                             Please reach out to one of the following administrators for approval:
                         </p>
                         <ul className="mt-2 text-sm text-blue-700 space-y-1">
-                            <li>• admin@thoughtbulb.dev</li>
-                            <li>• shetty.aneet@gmail.com</li>
+                            {SUPER_ADMIN_EMAILS.map((email) => (
+                                <li key={email}><a className="underline" href={`mailto:${email}`}>{email}</a></li>
+                            ))}
                         </ul>
                     </div>
 

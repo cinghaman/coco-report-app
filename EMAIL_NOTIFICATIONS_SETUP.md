@@ -49,7 +49,7 @@ All email notifications are now implemented using Mailgun API. This document out
 #### ✅ New User Created (by Admin)
 - **Trigger:** When an admin creates a new user
 - **Recipients:** All users with `admin` or `owner` role
-- **Location:** `src/app/api/admin/users/create/route.ts`
+- **Location:** `src/app/api/admin/users/route.ts` (POST method)
 - **Content:** User name, email, role, created by
 
 #### ✅ New User Deleted
@@ -61,7 +61,7 @@ All email notifications are now implemented using Mailgun API. This document out
 #### ✅ New User Signed Up (Self-Registration)
 - **Trigger:** When a new user self-registers and verifies email
 - **Recipients:** All users with `admin` or `owner` role
-- **Location:** `src/app/auth/callback/route.ts` + `src/app/api/users/signup-notification/route.ts`
+- **Location:** `src/app/auth/callback/route.ts`
 - **Content:** User name, email, awaiting approval notice
 - **Note:** Requires email verification to be enabled in Supabase
 
@@ -70,8 +70,8 @@ All email notifications are now implemented using Mailgun API. This document out
 #### ✅ Welcome Email (Admin-Created Users)
 - **Trigger:** When an admin creates a new user
 - **Recipients:** The newly created user
-- **Location:** `src/app/api/admin/users/create/route.ts`
-- **Content:** Login credentials, password change reminder, login link
+- **Location:** `src/app/api/admin/users/route.ts` (POST method)
+- **Content:** Login email and a link to choose a password (passwords are never emailed)
 
 #### ✅ Account Approved
 - **Trigger:** When an admin approves a pending user
@@ -150,7 +150,7 @@ CRON_SECRET=replace_with_a_long_random_secret
 1. **Admin creates user** → API creates user with `email_confirm: true`
 2. **User profile created** → Automatically approved
 3. **Admins notified** → New user created email
-4. **User receives welcome email** → With credentials and login link
+4. **User receives welcome email** → With a link to choose their password
 
 ---
 
@@ -160,7 +160,6 @@ CRON_SECRET=replace_with_a_long_random_secret
 - `POST /api/reports/notify-venue` - Notify a venue's admins/owners of a report or cash report
 - `GET /api/cron/monthly-reports` - Scheduled monthly venue reports (requires `CRON_SECRET`)
 - `POST /api/cron/monthly-reports` - Send monthly venue reports manually (admin/owner)
-- `POST /api/users/signup-notification` - Notify admins of new signup
 
 ---
 

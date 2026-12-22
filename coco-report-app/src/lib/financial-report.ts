@@ -54,8 +54,7 @@ export type FinancialTotals = {
   lockerWithdrawal: number
   deposit: number
   drawer: number
-  lineWithdrawals: number
-  tableWithdrawals: number
+  withdrawals: number
   serviceKwotowy: number
   representacja1: number
   todaysCash: number
@@ -103,8 +102,7 @@ export function emptyFinancialTotals(): FinancialTotals {
     lockerWithdrawal: 0,
     deposit: 0,
     drawer: 0,
-    lineWithdrawals: 0,
-    tableWithdrawals: 0,
+    withdrawals: 0,
     serviceKwotowy: 0,
     representacja1: 0,
     todaysCash: 0,
@@ -115,7 +113,6 @@ export function sumReportRow(
   totals: FinancialTotals,
   row: ApprovedReportRow,
   extras?: {
-    tableWithdrawals?: number
     serviceKwotowy?: number
     representacja1?: number
   }
@@ -142,7 +139,8 @@ export function sumReportRow(
   totals.lockerWithdrawal += n(row.locker_withdrawal)
   totals.deposit += n(row.deposit)
   totals.drawer += n(row.drawer)
-  totals.lineWithdrawals += n(row.withdrawal)
+  // Already the sum of the report's withdrawal entries; adding those too would double it
+  totals.withdrawals += n(row.withdrawal)
   totals.todaysCash += getTodaysCash({
     cash: n(row.cash),
     flavor: n(row.flavor),
@@ -150,7 +148,6 @@ export function sumReportRow(
     total_sale_with_special_payment: n(row.total_sale_with_special_payment),
   })
 
-  totals.tableWithdrawals += n(extras?.tableWithdrawals)
   totals.serviceKwotowy += n(extras?.serviceKwotowy)
   totals.representacja1 += n(extras?.representacja1)
 }
@@ -187,8 +184,7 @@ export function buildPaymentMix(totals: FinancialTotals): PaymentMixRow[] {
 
 export function buildOperatingCosts(totals: FinancialTotals) {
   return [
-    { label: 'Withdrawals (line items)', amount: totals.tableWithdrawals },
-    { label: 'Withdrawals (report field)', amount: totals.lineWithdrawals },
+    { label: 'Withdrawals', amount: totals.withdrawals },
     { label: 'Staff cost', amount: totals.staffCost },
     { label: 'Staff spent', amount: totals.staffSpent },
     { label: 'Service 10%', amount: totals.service10Percent },

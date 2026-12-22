@@ -18,6 +18,8 @@ import type {
 } from '@/lib/financial-report'
 import { filterVenuesForUser, userHasFullVenueAccess } from '@/lib/venue-access'
 import { formatPln } from '@/lib/money'
+import Notice from '@/components/ui/Notice'
+import Spinner from '@/components/ui/Spinner'
 
 type CashReportSummary = {
   reportCount: number
@@ -52,12 +54,6 @@ interface FinancialReportData {
   weeklyFinancial: FinancialPeriodRow[]
   monthlyFinancial: FinancialPeriodRow[]
   cashReportSummary: CashReportSummary
-  // legacy
-  totalGrossSales: number
-  totalGrossRevenue: number
-  totalNetRevenue: number
-  totalWithdrawals: number
-  totalTodaysCash?: number
 }
 
 interface AnalyticsContentProps {
@@ -125,7 +121,7 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
   const [selectedVenueId, setSelectedVenueId] = useState<string>('all')
   const [sendingMonthly, setSendingMonthly] = useState(false)
   const [monthlyNotice, setMonthlyNotice] = useState<string | null>(null)
-  const [groupBy, setGroupBy] = useState<AnalyticsGroupBy>('daily')
+  const [chosenGroupBy, setGroupBy] = useState<AnalyticsGroupBy | null>(null)
 
   const getDateRange = () => {
     const now = new Date()
@@ -158,8 +154,8 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
         if (!customStartDate || !customEndDate) {
           return { startDate: null, endDate: null }
         }
-        startDate = new Date(customStartDate)
-        endDate = new Date(customEndDate)
+        startDate = parseISO(customStartDate)
+        endDate = parseISO(customEndDate)
         break
       default:
         startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
@@ -168,106 +164,74 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
     return { startDate, endDate }
   }
 
-  const fetchVenues = async () => {
-    try {
-      if (!supabase) throw new Error('Supabase client not configured')
-
-      const { data, error: venueError } = await supabase
-        .from('venues')
-        .select('*')
-        .eq('is_active', true)
-        .order('name')
-
-      if (venueError) throw venueError
-
-      const accessibleVenues = filterVenuesForUser(user, data ?? [])
-      setVenues(accessibleVenues)
-
-      if (!userHasFullVenueAccess(user)) {
-        if (accessibleVenues.length === 1) {
-          setSelectedVenueId(accessibleVenues[0].id)
-        } else if (
-          selectedVenueId !== 'all' &&
-          !accessibleVenues.some((v) => v.id === selectedVenueId)
-        ) {
-          setSelectedVenueId(accessibleVenues[0]?.id ?? 'all')
-        }
-      }
-    } catch (err) {
-      console.error('Error fetching venues:', err)
+  useEffect(() => {
+    let active = true
+    supabase
+      .from('venues')
+      .select('*')
+      .eq('is_active', true)
+      .order('name')
+      .then(({ data, error }) => {
+        if (!active) return
+        if (error) return setError('Could not load venues. Please refresh the page.')
+        const available = filterVenuesForUser(user, data as Venue[])
+        setVenues(available)
+        if (available.length === 1) setSelectedVenueId(available[0].id)
+      })
+    return () => {
+      active = false
     }
-  }
+  }, [user])
 
-  const fetchReportData = async () => {
-    try {
+  const { startDate, endDate } = getDateRange()
+  const start = startDate && format(startDate, 'yyyy-MM-dd')
+  const end = endDate && format(endDate, 'yyyy-MM-dd')
+
+  useEffect(() => {
+    if (!start || !end || start > end) return
+    const controller = new AbortController()
+    const load = async () => {
       setLoading(true)
       setError(null)
-
-      const { startDate, endDate } = getDateRange()
-
-      if (dateRange === 'custom' && (!customStartDate || !customEndDate)) {
-        setError('Please select both start and end dates for custom range')
-        setLoading(false)
-        return
+      try {
+        const response = await authFetch('/api/analytics', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            startDate: start,
+            endDate: end,
+            venueId: selectedVenueId === 'all' ? null : selectedVenueId,
+          }),
+        })
+        const body = await response.json()
+        if (!response.ok) throw new Error(body.error)
+        setReportData(body)
+      } catch (err: unknown) {
+        // A newer filter choice replaced this request
+        if (controller.signal.aborted) return
+        setReportData(null)
+        setError((err instanceof Error && err.message) || 'Failed to load the financial report')
       }
-
-      if (!startDate || !endDate) {
-        setError('Please select a valid date range')
-        setLoading(false)
-        return
-      }
-
-      const response = await authFetch('/api/analytics', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          startDate: format(startDate, 'yyyy-MM-dd'),
-          endDate: format(endDate, 'yyyy-MM-dd'),
-          venueId: selectedVenueId === 'all' ? null : selectedVenueId,
-        }),
-      })
-
-      if (!response.ok) throw new Error('Failed to fetch financial report')
-
-      const data = await response.json()
-      setReportData(data)
-    } catch (err: unknown) {
-      console.error('Error fetching financial report:', err)
-      setError(err instanceof Error ? err.message : 'Failed to load financial report')
-    } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
-  }
+    load()
+    return () => controller.abort()
+  }, [start, end, selectedVenueId])
 
-  useEffect(() => {
-    fetchVenues()
-  }, [user.role, user.venue_ids])
+  const groupBy =
+    chosenGroupBy ?? defaultGroupByForRange(dateRange, reportData?.daysInRange ?? 30)
 
-  useEffect(() => {
-    if (dateRange === 'custom' && (!customStartDate || !customEndDate)) {
-      setReportData(null)
-      setError(null)
-      setLoading(false)
-      return
-    }
-    fetchReportData()
-  }, [dateRange, customStartDate, customEndDate, selectedVenueId, user.id, user.role])
-
-  useEffect(() => {
-    const dayCount = reportData?.daysInRange ?? 30
-    setGroupBy(defaultGroupByForRange(dateRange, dayCount))
-  }, [dateRange, reportData?.periodStart, reportData?.periodEnd, reportData?.daysInRange])
-
-  const periodSummaryLabel = useMemo(() => {
+  const periodSummaryLabel = (() => {
     if (!reportData?.periodStart || !reportData?.periodEnd) return ''
     const start = format(parseISO(reportData.periodStart), 'd MMM yyyy')
     const end = format(parseISO(reportData.periodEnd), 'd MMM yyyy')
     const venueLabel =
       selectedVenueId === 'all'
-        ? 'All venues'
+        ? userHasFullVenueAccess(user) ? 'All venues' : 'All my venues'
         : venues.find((v) => v.id === selectedVenueId)?.name ?? 'Selected venue'
     return `${start} – ${end} · ${venueLabel}`
-  }, [reportData?.periodStart, reportData?.periodEnd, selectedVenueId, venues])
+  })()
 
   const dateRangeLabels: Record<typeof dateRange, string> = {
     week: 'Last 7 days',
@@ -322,50 +286,13 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
 
   const s = reportData?.summary
   const totalWithdrawals =
-    (s?.tableWithdrawals ?? 0) + (s?.lineWithdrawals ?? 0)
+    s?.withdrawals ?? 0
   const totalOperatingCosts =
     reportData?.operatingCosts.reduce((sum, row) => sum + row.amount, 0) ?? 0
 
-  if (loading) {
-    return (
-      <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-        <div className="px-4 py-6 sm:px-0 animate-pulse space-y-6">
-          <div className="h-8 bg-gray-200 rounded w-1/3" />
-          <div className="h-4 bg-gray-200 rounded w-1/2" />
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            {[...Array(8)].map((_, i) => (
-              <div key={i} className="h-24 bg-gray-200 rounded-lg" />
-            ))}
-          </div>
-          <div className="h-64 bg-gray-200 rounded-lg" />
-        </div>
-      </div>
-    )
-  }
-
-  if (error && dateRange !== 'custom') {
-    return (
-      <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-        <div className="px-4 py-6 sm:px-0">
-          <div className="bg-red-50 border border-red-200 rounded-md p-4">
-            <h3 className="text-sm font-medium text-red-800">Error</h3>
-            <p className="mt-2 text-sm text-red-700">{error}</p>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
   return (
-    <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-      <div className="px-4 py-6 sm:px-0 space-y-8">
-        <div>
-          <h1 className="text-3xl font-bold text-gray-900">Financial Report</h1>
-          <p className="mt-2 text-gray-600">
-            Revenue, payment channels, operating costs, and cash position — all numbers, no charts.
-          </p>
-        </div>
-
+    <div>
+      <div className="space-y-6">
         <div className="bg-white shadow rounded-lg p-6">
           <h2 className="text-lg font-medium text-gray-900 mb-4">Filters</h2>
 
@@ -379,7 +306,9 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
               onChange={(e) => setSelectedVenueId(e.target.value)}
               className="block w-full max-w-md px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900"
             >
-              {userHasFullVenueAccess(user) && <option value="all">All Venues</option>}
+              {venues.length !== 1 && (
+                <option value="all">{userHasFullVenueAccess(user) ? 'All venues' : 'All my venues'}</option>
+              )}
               {venues.map((venue) => (
                 <option key={venue.id} value={venue.id}>
                   {venue.name}
@@ -403,7 +332,12 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
                 ].map((option) => (
                   <button
                     key={option.value}
-                    onClick={() => setDateRange(option.value as typeof dateRange)}
+                    type="button"
+                    aria-pressed={dateRange === option.value}
+                    onClick={() => {
+                      setDateRange(option.value as typeof dateRange)
+                      setGroupBy(null)
+                    }}
                     className={`px-4 py-2 rounded-md text-sm font-medium ${
                       dateRange === option.value
                         ? 'bg-emerald-600 text-white'
@@ -475,6 +409,12 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
           )}
         </div>
 
+        {error && <Notice tone="error">{error}</Notice>}
+
+        {start && end && start > end && (
+          <Notice tone="warning">The end date must be after the start date.</Notice>
+        )}
+
         {dateRange === 'custom' && (!customStartDate || !customEndDate) && (
           <div className="bg-blue-50 border border-blue-200 rounded-md p-4">
             <p className="text-sm text-blue-700">
@@ -491,8 +431,10 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
           </div>
         )}
 
-        {reportData && s && (
-          <>
+        {loading && !reportData && start && <Spinner />}
+
+        {reportData && s && start && end && (
+          <div aria-busy={loading} className={`space-y-8 transition-opacity ${loading ? 'opacity-50' : ''}`}>
             <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3">
               <p className="text-sm font-medium text-emerald-900">
                 {dateRangeLabels[dateRange]} · {periodSummaryLabel}
@@ -678,7 +620,6 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
             {(reportData.venueFinancial?.length ?? 0) > 0 && (
               <SectionTable
                 title="By venue"
-                description="Coco Lounge and Thai Varso are totaled separately, including Service (Kwotowy)."
               >
                 <table className="min-w-full divide-y divide-gray-200 text-sm text-gray-900">
                   <thead className="bg-gray-50">
@@ -711,7 +652,7 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
                           {formatCurrency(row.deliveryAppsTotal)}
                         </td>
                         <td className={`px-3 py-2 ${amountCell}`}>
-                          {formatCurrency(row.tableWithdrawals + row.lineWithdrawals)}
+                          {formatCurrency(row.withdrawals)}
                         </td>
                         <td className={`px-3 py-2 ${amountCell}`}>{formatCurrency(row.serviceKwotowy)}</td>
                         <td className={`px-3 py-2 ${amountCell}`}>{formatCurrency(row.service10Percent)}</td>
@@ -786,7 +727,7 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
                           {formatCurrency(row.deliveryAppsTotal)}
                         </td>
                         <td className={`px-3 py-2 ${amountCell}`}>
-                          {formatCurrency(row.tableWithdrawals + row.lineWithdrawals)}
+                          {formatCurrency(row.withdrawals)}
                         </td>
                         <td className={`px-3 py-2 ${amountCell}`}>{formatCurrency(row.serviceKwotowy)}</td>
                         <td className={`px-3 py-2 ${amountCell}`}>{formatCurrency(row.staffCost)}</td>
@@ -818,7 +759,7 @@ export default function AnalyticsContent({ user }: AnalyticsContentProps) {
                 <p className="text-sm text-gray-500">No approved reports in this period.</p>
               )}
             </div>
-          </>
+          </div>
         )}
       </div>
     </div>

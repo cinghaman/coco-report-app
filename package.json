@@ -7,8 +7,5 @@
     "start": "cd coco-report-app && npm run start",
     "dev": "cd coco-report-app && npm run dev",
     "install:app": "cd coco-report-app && npm install"
-  },
-  "dependencies": {
-    "dotenv": "^17.2.3"
   }
 }

@@ -1,61 +1,39 @@
 'use client'
 
 import { useState, useEffect, useCallback } from 'react'
-import { useRouter } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
+import Notice from '@/components/ui/Notice'
+import Spinner from '@/components/ui/Spinner'
 import { supabase } from '@/lib/supabase'
 import type { User, DailyReport, Venue } from '@/lib/supabase'
 import { getTodaysCash } from '@/lib/todays-cash'
 import { canEditReport, canViewReport } from '@/lib/venue-access'
 import { formatPln } from '@/lib/money'
+import { statusColor } from '@/lib/report-status'
 
 interface ReportDetailProps {
   reportId: string
   user: User
 }
 
-interface Withdrawal {
-  id: string
-  amount: number
-  reason: string
-}
-
-interface Representacja1 {
-  id: string
-  amount: number
-  reason: string
-}
-
-interface ServiceKwotowy {
-  id: string
-  amount: number
-  reason: string
-}
-
-interface Strata {
-  id: string
-  amount: number
-  reason: string
-}
+type Entry = { id: string; amount: number; reason: string | null }
+type Person = { display_name: string | null; email: string } | null
+type ReportWithPeople = DailyReport & { created_by_user: Person; approved_by_user: Person }
 
 export default function ReportDetail({ reportId, user }: ReportDetailProps) {
   const router = useRouter()
-  const [report, setReport] = useState<DailyReport | null>(null)
+  const saved = useSearchParams().get('saved')
+  const [report, setReport] = useState<ReportWithPeople | null>(null)
   const [venue, setVenue] = useState<Venue | null>(null)
-  const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([])
-  const [representacja1, setRepresentacja1] = useState<Representacja1[]>([])
-  const [serviceKwotowy, setServiceKwotowy] = useState<ServiceKwotowy[]>([])
-  const [strata, setStrata] = useState<Strata[]>([])
+  const [withdrawals, setWithdrawals] = useState<Entry[]>([])
+  const [representacja1, setRepresentacja1] = useState<Entry[]>([])
+  const [serviceKwotowy, setServiceKwotowy] = useState<Entry[]>([])
+  const [strata, setStrata] = useState<Entry[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   const fetchReport = useCallback(async () => {
     try {
-      setLoading(true)
-      
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
-      }
-      
       const { data: reportData, error: reportError } = await supabase
         .from('daily_reports')
         .select(`
@@ -80,65 +58,32 @@ export default function ReportDetail({ reportId, user }: ReportDetailProps) {
         return
       }
 
-      // Fetch withdrawals for this report
-      const { data: withdrawalsData, error: withdrawalsError } = await supabase
-        .from('report_withdrawals')
-        .select('*')
-        .eq('report_id', reportId)
-        .order('created_at')
-
-      if (withdrawalsError) {
-        console.error('Error fetching withdrawals:', withdrawalsError)
-      }
-
-      // Fetch representacja1 entries for this report
-      const { data: representacja1Data, error: representacja1Error } = await supabase
-        .from('report_representacja_1')
-        .select('*')
-        .eq('report_id', reportId)
-        .order('created_at')
-
-      if (representacja1Error) {
-        console.error('Error fetching representacja1:', representacja1Error)
-      }
-
-      // Fetch service_kwotowy entries for this report
-      const { data: serviceKwotowyData, error: serviceKwotowyError } = await supabase
-        .from('report_service_kwotowy')
-        .select('*')
-        .eq('report_id', reportId)
-        .order('created_at')
-
-      if (serviceKwotowyError) {
-        console.error('Error fetching service kwotowy:', serviceKwotowyError)
-      }
-
-      // Fetch strata entries for this report
-      const { data: strataData, error: strataError } = await supabase
-        .from('report_strata')
-        .select('*')
-        .eq('report_id', reportId)
-        .order('created_at')
-
-      if (strataError) {
-        console.error('Error fetching strata:', strataError)
-      }
+      const lists = await Promise.all(
+        ['report_withdrawals', 'report_representacja_1', 'report_service_kwotowy', 'report_strata'].map(
+          (table) =>
+            supabase.from(table).select('id, amount, reason').eq('report_id', reportId).order('created_at')
+        )
+      )
+      // A missing list would look like zero, so show an error instead
+      const failed = lists.find((list) => list.error)
+      if (failed) throw failed.error
 
       setReport(reportData)
       setVenue(reportData.venues)
-      setWithdrawals(withdrawalsData || [])
-      setRepresentacja1(representacja1Data || [])
-      setServiceKwotowy(serviceKwotowyData || [])
-      setStrata(strataData || [])
+      setWithdrawals(lists[0].data ?? [])
+      setRepresentacja1(lists[1].data ?? [])
+      setServiceKwotowy(lists[2].data ?? [])
+      setStrata(lists[3].data ?? [])
     } catch (error) {
       console.error('Error fetching report:', error)
       setError('Failed to load report')
     } finally {
       setLoading(false)
     }
-  }, [reportId, user.id, user.role, user.venue_ids])
+  }, [reportId, user])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is set after the fetch
     fetchReport()
   }, [fetchReport])
 
@@ -162,44 +107,12 @@ export default function ReportDetail({ reportId, user }: ReportDetailProps) {
     })
   }
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'draft': return 'bg-yellow-100 text-yellow-800'
-      case 'submitted': return 'bg-blue-100 text-blue-800'
-      case 'approved': return 'bg-green-100 text-green-800'
-      case 'locked': return 'bg-gray-100 text-gray-800'
-      default: return 'bg-gray-100 text-gray-800'
-    }
-  }
-
   const canEdit = () => (report ? canEditReport(user, report) : false)
 
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600"></div>
-      </div>
-    )
-  }
+  if (loading) return <Spinner />
 
-  if (error) {
-    return (
-      <div className="bg-red-50 border border-red-200 rounded-md p-4">
-        <div className="flex">
-          <div className="flex-shrink-0">
-            <svg className="h-5 w-5 text-red-400" fill="currentColor" viewBox="0 0 20 20">
-              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-            </svg>
-          </div>
-          <div className="ml-3">
-            <h3 className="text-sm font-medium text-red-800">Error</h3>
-            <p className="mt-1 text-sm text-red-700">{error}</p>
-          </div>
-        </div>
-      </div>
-    )
-  }
+  if (error) return <Notice tone="error">{error}</Notice>
 
   if (!report) {
     return (
@@ -212,12 +125,18 @@ export default function ReportDetail({ reportId, user }: ReportDetailProps) {
 
   return (
     <div className="space-y-6">
+      {saved === '1' && <Notice tone="success">Report submitted and emailed to the venue&apos;s admins.</Notice>}
+      {saved === 'draft' && <Notice tone="success">Draft saved. Submit it when the day is complete.</Notice>}
+      {saved === 'no-email' && (
+        <Notice tone="warning">Report saved, but the notification email could not be sent.</Notice>
+      )}
+
       {/* Header */}
       <div className="bg-white shadow sm:rounded-lg">
         <div className="px-4 py-5 sm:p-6">
           <div className="md:flex md:items-center md:justify-between">
             <div className="flex-1 min-w-0">
-              <h2 className="text-2xl font-bold leading-7 text-gray-900 sm:text-3xl sm:truncate">
+              <h2 className="text-2xl font-bold text-gray-900 sm:text-3xl">
                 Daily Report - {venue?.name}
               </h2>
               <div className="mt-1 flex flex-col sm:flex-row sm:flex-wrap sm:mt-0 sm:space-x-6">
@@ -228,7 +147,7 @@ export default function ReportDetail({ reportId, user }: ReportDetailProps) {
                   {formatDate(report.for_date)}
                 </div>
                 <div className="mt-2 flex items-center text-sm text-gray-500">
-                  <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${getStatusColor(report.status)}`}>
+                  <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${statusColor(report.status)}`}>
                     {report.status}
                   </span>
                 </div>
@@ -242,7 +161,7 @@ export default function ReportDetail({ reportId, user }: ReportDetailProps) {
             </div>
             <div className="mt-4 flex md:mt-0 md:ml-4 space-x-3">
               <button
-                onClick={() => router.back()}
+                onClick={() => router.push('/dashboard')}
                 className="bg-white py-2 px-4 border border-gray-300 rounded-md shadow-sm text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
               >
                 Back

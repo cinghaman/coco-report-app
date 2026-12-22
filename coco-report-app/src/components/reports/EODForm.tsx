@@ -1,1347 +1,408 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { supabase } from '@/lib/supabase'
-import type { User, Venue, DailyReport, ReportStatus } from '@/lib/supabase'
-import { getTodaysCash } from '@/lib/todays-cash'
-import { venueEmailFromName, venueNameFromJoinedRow, fetchVenueNameById } from '@/lib/report-notifications'
-import { filterVenuesForUser } from '@/lib/venue-access'
-import { formatPln } from '@/lib/money'
+import EntryList, {
+  inputClass,
+  newEntry,
+  sumEntries,
+  type Entry,
+} from '@/components/reports/EntryList'
+import Notice from '@/components/ui/Notice'
+import Spinner from '@/components/ui/Spinner'
+import { buildDailyReportEmail } from '@/lib/daily-report-email'
+import {
+  dailyReportTotals,
+  FORMULAS,
+  SALES_FIELDS,
+  type SalesField,
+} from '@/lib/daily-report-totals'
+import { formatPln, parseMoney } from '@/lib/money'
+import { requestVenueEmail, saveErrorMessage } from '@/lib/notify-client'
+import { replaceLines } from '@/lib/replace-lines'
+import { supabase, type DailyReport, type User, type Venue } from '@/lib/supabase'
+import { canEditReport, filterVenuesForUser } from '@/lib/venue-access'
 
-interface EODFormProps {
-  user: User
-  initialData?: Record<string, unknown> // For editing existing reports
+type AmountField = SalesField | 'service_10_percent' | 'staff_spent'
+
+const AMOUNT_FIELDS: AmountField[] = [
+  ...SALES_FIELDS.map(([field]) => field),
+  'service_10_percent',
+  'staff_spent',
+]
+
+const ENTRY_TABLES = {
+  withdrawals: 'report_withdrawals',
+  serviceKwotowy: 'report_service_kwotowy',
+  representacja1: 'report_representacja_1',
+  strata: 'report_strata',
+} as const
+
+type EntryKey = keyof typeof ENTRY_TABLES
+const ENTRY_KEYS = Object.keys(ENTRY_TABLES) as EntryKey[]
+
+const toText = (value: unknown) => (Number(value) ? String(value) : '')
+
+function Total({ label, value, formula }: { label: string; value: number; formula: string }) {
+  return (
+    <div className="rounded-lg border border-gray-200 bg-gray-50 p-4">
+      <div className="text-sm font-medium text-gray-600">{label}</div>
+      <div className="text-xl font-bold tabular-nums text-gray-900">{formatPln(value)}</div>
+      <div className="mt-1 text-xs text-gray-500">{formula}</div>
+    </div>
+  )
 }
 
-interface FormData {
-  venue_id: string
-  for_date: string
-  // Core sales
-  total_sale_gross: number
-  card_1: number
-  card_2: number
-  cash: number
-  flavor: number
-  cash_deposits: number
-  przelew: number
-  glovo: number
-  uber: number
-  wolt: number
-  pyszne: number
-  bolt: number
-  total_sale_with_special_payment: number
-  // Expenditure
-  withdrawal: number
-  locker_withdrawal: number
-  deposit: number
-  staff_cost: number
-  service_10_percent: number
-  // Management Info
-  staff_spent: number
-  // Revenue fields
-  gross_revenue: number
-  net_revenue: number
-  // Carryover & derived snapshots
-  cash_previous_day: number
-  calculated_cash_expected: number
-  reconciliation_diff: number
-}
-
-/** Only columns that exist on `daily_reports` — avoids PostgREST 400s when extra keys slip into state. */
-function buildDailyReportSavePayload(
-  formData: FormData,
-  opts: {
-    status: ReportStatus
-    cashPreviousDay: number
-    drawer: number
-  }
-): Partial<DailyReport> {
-  return {
-    venue_id: formData.venue_id,
-    for_date: formData.for_date,
-    total_sale_gross: formData.total_sale_gross,
-    card_1: formData.card_1,
-    card_2: formData.card_2,
-    cash: formData.cash,
-    flavor: formData.flavor,
-    cash_deposits: formData.cash_deposits,
-    przelew: formData.przelew,
-    glovo: formData.glovo,
-    uber: formData.uber,
-    wolt: formData.wolt,
-    pyszne: formData.pyszne,
-    bolt: formData.bolt,
-    total_sale_with_special_payment: formData.total_sale_with_special_payment,
-    withdrawal: formData.withdrawal,
-    locker_withdrawal: formData.locker_withdrawal,
-    deposit: formData.deposit,
-    staff_cost: formData.staff_cost,
-    service_10_percent: formData.service_10_percent,
-    staff_spent: formData.staff_spent,
-    gross_revenue: formData.gross_revenue,
-    net_revenue: formData.net_revenue,
-    cash_previous_day: opts.cashPreviousDay,
-    calculated_cash_expected: formData.calculated_cash_expected,
-    reconciliation_diff: formData.reconciliation_diff,
-    drawer: opts.drawer,
-    status: opts.status,
-  }
-}
-
-export default function EODForm({ user, initialData }: EODFormProps) {
+export default function EODForm({ user, reportId }: { user: User; reportId?: string }) {
   const router = useRouter()
   const [venues, setVenues] = useState<Venue[]>([])
+  const [existing, setExisting] = useState<DailyReport | null>(null)
+  const [venueId, setVenueId] = useState('')
+  const [date, setDate] = useState(() => new Date().toISOString().split('T')[0])
+  const [amounts, setAmounts] = useState<Partial<Record<AmountField, string>>>({})
+  const [entries, setEntries] = useState<Record<EntryKey, Entry[]>>(() => ({
+    withdrawals: [newEntry()],
+    serviceKwotowy: [newEntry()],
+    representacja1: [newEntry()],
+    strata: [newEntry()],
+  }))
+  const [previousCash, setPreviousCash] = useState(0)
+  // Set once the report row exists, so a retry after a partial failure updates it
+  const [savedId, setSavedId] = useState(reportId)
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [errors, setErrors] = useState<Record<string, string>>({})
-  const [cashPreviousDay, setCashPreviousDay] = useState<number>(0)
-  const [reportId] = useState<string | null>(initialData?.id as string || null)
-  const [displayValues, setDisplayValues] = useState<Record<string, string>>({})
-  const [withdrawals, setWithdrawals] = useState<Array<{ id: string, amount: number, reason: string }>>([{ id: '1', amount: 0, reason: '' }])
-  const [representacja1, setRepresentacja1] = useState<Array<{ id: string, amount: number, reason: string }>>([{ id: '1', amount: 0, reason: '' }])
-  const [serviceKwotowy, setServiceKwotowy] = useState<Array<{ id: string, amount: number, reason: string }>>([{ id: '1', amount: 0, reason: '' }])
-  const [strata, setStrata] = useState<Array<{ id: string, amount: number, reason: string }>>([{ id: '1', amount: 0, reason: '' }])
-
-  const [formData, setFormData] = useState<FormData>({
-    venue_id: (initialData?.venue_id as string) || '',
-    for_date: (initialData?.for_date as string) || new Date().toISOString().split('T')[0],
-    total_sale_gross: (initialData?.total_sale_gross as number) || 0,
-    card_1: (initialData?.card_1 as number) || 0,
-    card_2: (initialData?.card_2 as number) || 0,
-    cash: (initialData?.cash as number) || 0,
-    flavor: (initialData?.flavor as number) || 0,
-    cash_deposits: (initialData?.cash_deposits as number) || 0,
-    przelew: (initialData?.przelew as number) || 0,
-    glovo: (initialData?.glovo as number) || 0,
-    uber: (initialData?.uber as number) || 0,
-    wolt: (initialData?.wolt as number) || 0,
-    pyszne: (initialData?.pyszne as number) || 0,
-    bolt: (initialData?.bolt as number) || 0,
-    total_sale_with_special_payment: (initialData?.total_sale_with_special_payment as number) || 0,
-    withdrawal: (initialData?.withdrawal as number) || 0,
-    locker_withdrawal: (initialData?.locker_withdrawal as number) || 0,
-    deposit: (initialData?.deposit as number) || 0,
-    staff_cost: (initialData?.staff_cost as number) || 0,
-    service_10_percent: (initialData?.service_10_percent as number) || 0,
-    staff_spent: (initialData?.staff_spent as number) || 0,
-    gross_revenue: (initialData?.gross_revenue as number) || 0,
-    net_revenue: (initialData?.net_revenue as number) || 0,
-    // Carryover & derived snapshots
-    cash_previous_day: (initialData?.cash_previous_day as number) || 0,
-    calculated_cash_expected: (initialData?.calculated_cash_expected as number) || 0,
-    reconciliation_diff: (initialData?.reconciliation_diff as number) || 0
-  })
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [saving, setSaving] = useState<'draft' | 'submitted' | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    fetchVenues()
-    if (initialData) {
-      fetchWithdrawals()
-      fetchRepresentacja1()
-      fetchServiceKwotowy()
-      fetchStrata()
-    }
-  }, [initialData])
-
-  // Initialize displayValues with initialData when editing
-  useEffect(() => {
-    if (initialData) {
-      const initialDisplayValues: Record<string, string> = {}
-
-      // Initialize display values for all number fields
-      const numberFields = [
-        'total_sale_gross', 'card_1', 'card_2', 'cash', 'flavor', 'cash_deposits',
-        'przelew', 'glovo', 'uber', 'wolt', 'pyszne', 'bolt', 'total_sale_with_special_payment',
-        'withdrawal', 'locker_withdrawal', 'deposit', 'staff_cost', 'service_10_percent', 'staff_spent',
-        'gross_revenue', 'net_revenue', 'cash_previous_day', 'calculated_cash_expected', 'reconciliation_diff'
-      ]
-
-      numberFields.forEach(field => {
-        const value = initialData[field]
-        if (value !== undefined && value !== null) {
-          initialDisplayValues[field] = value.toString()
-        }
-      })
-
-      setDisplayValues(initialDisplayValues)
-    }
-  }, [initialData])
-
-  const fetchVenues = async () => {
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
-      }
-
-      const { data, error } = await supabase
+    let active = true
+    const load = async () => {
+      const { data: allVenues, error: venuesError } = await supabase
         .from('venues')
         .select('*')
         .eq('is_active', true)
         .order('name')
+      if (venuesError) throw venuesError
+      const available = filterVenuesForUser(user, allVenues as Venue[])
+      if (!active) return
+      setVenues(available)
 
-      if (error) throw error
-
-      const accessibleVenues = filterVenuesForUser(user, data ?? [])
-
-      setVenues(accessibleVenues)
-
-      // Auto-select first venue if user has access to only one AND we're not editing
-      if (accessibleVenues.length === 1 && !initialData) {
-        setFormData(prev => ({ ...prev, venue_id: accessibleVenues[0].id }))
-      }
-    } catch (error) {
-      console.error('Error fetching venues:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const fetchPreviousDayCash = async () => {
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
+      if (!reportId) {
+        if (available.length === 1) setVenueId(available[0].id)
+        return
       }
 
-      const { data, error } = await supabase.rpc('fn_prev_day_cash', {
-        p_venue: formData.venue_id,
-        p_date: formData.for_date
-      })
-
-      if (error) throw error
-      setCashPreviousDay(data || 0)
-    } catch (error) {
-      console.error('Error fetching previous day cash:', error)
-      setCashPreviousDay(0)
-    }
-  }
-
-  const fetchWithdrawals = async () => {
-    if (!initialData?.id) return
-
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
+      const [{ data: report, error: reportError }, ...lists] = await Promise.all([
+        supabase.from('daily_reports').select('*').eq('id', reportId).single(),
+        ...ENTRY_KEYS.map((key) =>
+          supabase
+            .from(ENTRY_TABLES[key])
+            .select('id, amount, reason')
+            .eq('report_id', reportId)
+            .order('created_at')
+        ),
+      ])
+      if (reportError) throw reportError
+      // Saving replaces these entries, so never open the form without them
+      const failed = lists.find((list) => list.error)
+      if (failed) throw failed.error
+      if (!active) return
+      if (!canEditReport(user, report)) {
+        setLoadError('You do not have permission to edit this report.')
+        return
       }
 
-      const { data, error } = await supabase
-        .from('report_withdrawals')
-        .select('*')
-        .eq('report_id', initialData.id)
-        .order('created_at')
-
-      if (error) throw error
-
-      if (data && data.length > 0) {
-        const withdrawalsData = data.map(w => ({
-          id: w.id,
-          amount: w.amount,
-          reason: w.reason || ''
-        }))
-        setWithdrawals(withdrawalsData)
-      } else {
-        // If no withdrawals found, keep the default empty withdrawal
-        setWithdrawals([{ id: '1', amount: 0, reason: '' }])
-      }
-    } catch (error) {
-      console.error('Error fetching withdrawals:', error)
-      // Keep default withdrawal on error
-      setWithdrawals([{ id: '1', amount: 0, reason: '' }])
+      setExisting(report)
+      setVenueId(report.venue_id)
+      setDate(report.for_date)
+      setAmounts(Object.fromEntries(AMOUNT_FIELDS.map((f) => [f, toText(report[f])])))
+      setEntries(
+        Object.fromEntries(
+          ENTRY_KEYS.map((key, i) => {
+            const rows = (lists[i].data ?? []).map((row) => ({
+              id: row.id as string,
+              amount: toText(row.amount),
+              reason: (row.reason as string) ?? '',
+            }))
+            return [key, rows.length > 0 ? rows : [newEntry()]]
+          })
+        ) as Record<EntryKey, Entry[]>
+      )
     }
-  }
-
-  const fetchRepresentacja1 = async () => {
-    if (!initialData?.id) return
-
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
-      }
-
-      const { data, error } = await supabase
-        .from('report_representacja_1')
-        .select('*')
-        .eq('report_id', initialData.id)
-        .order('created_at')
-
-      if (error) throw error
-
-      if (data && data.length > 0) {
-        const representacja1Data = data.map(r => ({
-          id: r.id,
-          amount: r.amount,
-          reason: r.reason || ''
-        }))
-        setRepresentacja1(representacja1Data)
-      } else {
-        setRepresentacja1([{ id: '1', amount: 0, reason: '' }])
-      }
-    } catch (error) {
-      console.error('Error fetching representacja1:', error)
-      setRepresentacja1([{ id: '1', amount: 0, reason: '' }])
+    load()
+      .catch(() => active && setLoadError('Could not load the report. Please refresh the page.'))
+      .finally(() => active && setLoading(false))
+    return () => {
+      active = false
     }
-  }
-
-  const fetchServiceKwotowy = async () => {
-    if (!initialData?.id) return
-
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
-      }
-
-      const { data, error } = await supabase
-        .from('report_service_kwotowy')
-        .select('*')
-        .eq('report_id', initialData.id)
-        .order('created_at')
-
-      if (error) throw error
-
-      if (data && data.length > 0) {
-        const serviceKwotowyData = data.map(s => ({
-          id: s.id,
-          amount: s.amount,
-          reason: s.reason || ''
-        }))
-        setServiceKwotowy(serviceKwotowyData)
-      } else {
-        setServiceKwotowy([{ id: '1', amount: 0, reason: '' }])
-      }
-    } catch (error) {
-      console.error('Error fetching service kwotowy:', error)
-      setServiceKwotowy([{ id: '1', amount: 0, reason: '' }])
-    }
-  }
-
-  const fetchStrata = async () => {
-    if (!initialData?.id) return
-
-    try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
-      }
-
-      const { data, error } = await supabase
-        .from('report_strata')
-        .select('*')
-        .eq('report_id', initialData.id)
-        .order('created_at')
-
-      if (error) throw error
-
-      if (data && data.length > 0) {
-        const strataData = data.map(s => ({
-          id: s.id,
-          amount: s.amount,
-          reason: s.reason || ''
-        }))
-        setStrata(strataData)
-      } else {
-        setStrata([{ id: '1', amount: 0, reason: '' }])
-      }
-    } catch (error) {
-      console.error('Error fetching strata:', error)
-      setStrata([{ id: '1', amount: 0, reason: '' }])
-    }
-  }
-
-  const validateForm = (): boolean => {
-    const newErrors: Record<string, string> = {}
-
-    if (!formData.venue_id) {
-      newErrors.venue_id = 'Please select a venue'
-    }
-
-    if (!formData.for_date) {
-      newErrors.for_date = 'Please select a date'
-    }
-
-    if (formData.total_sale_gross <= 0) {
-      newErrors.total_sale_gross = 'Total sales must be greater than 0'
-    }
-
-    setErrors(newErrors)
-    return Object.keys(newErrors).length === 0
-  }
-
-  const handleInputChange = (field: keyof FormData, value: string | number) => {
-    setFormData(prev => ({ ...prev, [field]: value }))
-
-    // Clear error when user starts typing
-    if (errors[field]) {
-      setErrors(prev => ({ ...prev, [field]: '' }))
-    }
-  }
-
-  const handleNumberInputChange = (field: keyof FormData, value: string) => {
-    // Store the raw display value
-    setDisplayValues(prev => ({ ...prev, [field]: value }))
-
-    // Handle empty input
-    if (value.trim() === '' || value.trim() === '.') {
-      setFormData(prev => ({ ...prev, [field]: 0 }))
-      return
-    }
-
-    // Convert to number, allowing decimals
-    const numericValue = parseFloat(value) || 0
-
-    setFormData(prev => ({ ...prev, [field]: numericValue }))
-
-    // Clear error when user starts typing
-    if (errors[field]) {
-      setErrors(prev => ({ ...prev, [field]: '' }))
-    }
-  }
-
-
-  const addWithdrawal = () => {
-    const newId = Date.now().toString()
-    setWithdrawals(prev => [...prev, { id: newId, amount: 0, reason: '' }])
-  }
-
-  const removeWithdrawal = (id: string) => {
-    if (withdrawals.length > 1) {
-      setWithdrawals(prev => prev.filter(w => w.id !== id))
-    }
-  }
-
-  const updateWithdrawal = (id: string, field: 'amount' | 'reason', value: string | number) => {
-    setWithdrawals(prev => prev.map(w =>
-      w.id === id ? { ...w, [field]: value } : w
-    ))
-  }
-
-  const getTotalWithdrawals = () => {
-    return withdrawals.reduce((sum, w) => sum + w.amount, 0)
-  }
-
-  const addRepresentacja1 = () => {
-    const newId = Date.now().toString()
-    setRepresentacja1(prev => [...prev, { id: newId, amount: 0, reason: '' }])
-  }
-
-  const removeRepresentacja1 = (id: string) => {
-    if (representacja1.length > 1) {
-      setRepresentacja1(prev => prev.filter(r => r.id !== id))
-    }
-  }
-
-  const updateRepresentacja1 = (id: string, field: 'amount' | 'reason', value: string | number) => {
-    setRepresentacja1(prev => prev.map(r =>
-      r.id === id ? { ...r, [field]: value } : r
-    ))
-  }
-
-  const getTotalRepresentacja1 = () => {
-    return representacja1.reduce((sum, r) => sum + r.amount, 0)
-  }
-
-  const addServiceKwotowy = () => {
-    const newId = Date.now().toString()
-    setServiceKwotowy(prev => [...prev, { id: newId, amount: 0, reason: '' }])
-  }
-
-  const removeServiceKwotowy = (id: string) => {
-    if (serviceKwotowy.length > 1) {
-      setServiceKwotowy(prev => prev.filter(s => s.id !== id))
-    }
-  }
-
-  const updateServiceKwotowy = (id: string, field: 'amount' | 'reason', value: string | number) => {
-    setServiceKwotowy(prev => prev.map(s =>
-      s.id === id ? { ...s, [field]: value } : s
-    ))
-  }
-
-  const getTotalServiceKwotowy = () => {
-    return serviceKwotowy.reduce((sum, s) => sum + s.amount, 0)
-  }
-
-  const addStrata = () => {
-    const newId = Date.now().toString()
-    setStrata(prev => [...prev, { id: newId, amount: 0, reason: '' }])
-  }
-
-  const removeStrata = (id: string) => {
-    if (strata.length > 1) {
-      setStrata(prev => prev.filter(s => s.id !== id))
-    }
-  }
-
-  const updateStrata = (id: string, field: 'amount' | 'reason', value: string | number) => {
-    setStrata(prev => prev.map(s =>
-      s.id === id ? { ...s, [field]: value } : s
-    ))
-  }
-
-  const getTotalStrata = () => {
-    return strata.reduce((sum, s) => sum + s.amount, 0)
-  }
+  }, [user, reportId])
 
   useEffect(() => {
-    if (formData.venue_id && formData.for_date) {
-      fetchPreviousDayCash()
+    if (!venueId || !date) return
+    let active = true
+    supabase
+      .rpc('fn_prev_day_cash', { p_venue: venueId, p_date: date })
+      .then(({ data }) => active && setPreviousCash(Number(data) || 0))
+    return () => {
+      active = false
     }
-  }, [formData.venue_id, formData.for_date])
+  }, [venueId, date])
 
-  // Update formData withdrawal when withdrawals change
-  useEffect(() => {
-    setFormData(prev => ({ ...prev, withdrawal: getTotalWithdrawals() }))
-  }, [withdrawals])
+  const amount = (field: AmountField) => parseMoney(amounts[field] ?? '') || 0
+  const sales = Object.fromEntries(
+    SALES_FIELDS.map(([field]) => [field, amount(field)])
+  ) as Record<SalesField, number>
+  const totalWithdrawals = sumEntries(entries.withdrawals)
+  const totals = dailyReportTotals(sales, {
+    withdrawals: totalWithdrawals,
+    serviceKwotowy: sumEntries(entries.serviceKwotowy),
+    service10Percent: amount('service_10_percent'),
+  })
 
-  // Auto-calculate total_sale_gross (excluding Representacja 1; including cash_deposits)
-  useEffect(() => {
-    const calculatedTotal = formData.card_1 + formData.card_2 + formData.cash +
-      formData.flavor + formData.cash_deposits +
-      formData.przelew + formData.glovo + formData.uber +
-      formData.wolt + formData.pyszne + formData.bolt +
-      formData.total_sale_with_special_payment
-    setFormData(prev => ({ ...prev, total_sale_gross: calculatedTotal }))
-  }, [formData.card_1, formData.card_2, formData.cash, formData.flavor, formData.cash_deposits,
-  formData.przelew, formData.glovo, formData.uber, formData.wolt, formData.pyszne,
-  formData.bolt, formData.total_sale_with_special_payment])
+  const validate = (): string | null => {
+    if (!venueId) return 'Please select a venue.'
+    if (!date) return 'Please select a date.'
+    const typed = [
+      ...AMOUNT_FIELDS.map((f) => amounts[f] ?? ''),
+      ...ENTRY_KEYS.flatMap((key) => entries[key].map((e) => e.amount)),
+    ]
+    if (typed.some((text) => Number.isNaN(parseMoney(text)))) {
+      return 'Some amounts are not valid numbers. They are outlined in red.'
+    }
+    if (totals.grossSales <= 0) return 'Total sales must be greater than 0.'
+    return null
+  }
 
-  // Auto-calculate gross revenue
-  useEffect(() => {
-    const totalCardPayment = formData.card_1 + formData.card_2
-    const totalIncomeFromDelivery = (formData.przelew + formData.glovo + formData.uber + formData.wolt + formData.pyszne + formData.bolt) * 0.70
-    const grossRevenue = totalCardPayment + totalIncomeFromDelivery + formData.total_sale_with_special_payment + formData.cash + formData.flavor + formData.cash_deposits
-    setFormData(prev => ({ ...prev, gross_revenue: grossRevenue }))
-  }, [formData.card_1, formData.card_2, formData.przelew, formData.glovo, formData.uber, formData.wolt, formData.pyszne, formData.bolt, formData.total_sale_with_special_payment, formData.cash, formData.flavor, formData.cash_deposits])
+  const save = async (status: 'draft' | 'submitted') => {
+    const problem = validate()
+    setError(problem)
+    if (problem) return
 
-  // Auto-calculate net revenue
-  useEffect(() => {
-    const totalService = (getTotalServiceKwotowy() + formData.service_10_percent) * 0.90
-    const netRevenue = formData.gross_revenue - getTotalWithdrawals() - totalService
-    setFormData(prev => ({ ...prev, net_revenue: netRevenue }))
-  }, [formData.gross_revenue, formData.service_10_percent, withdrawals, serviceKwotowy])
-
-  const handleSave = async (status: 'draft' | 'submitted') => {
-    if (!validateForm()) return
-
-    setSaving(true)
+    setSaving(status)
     try {
-      if (!supabase) {
-        throw new Error('Supabase client not configured')
+      const now = new Date().toISOString()
+      const row: Partial<DailyReport> = {
+        venue_id: venueId,
+        for_date: date,
+        ...sales,
+        service_10_percent: amount('service_10_percent'),
+        staff_spent: amount('staff_spent'),
+        withdrawal: totalWithdrawals,
+        total_sale_gross: totals.grossSales,
+        gross_revenue: totals.grossRevenue,
+        net_revenue: totals.netRevenue,
+        cash_previous_day: previousCash,
+        // Submitted reports count straight away; there is no separate approval step
+        status: status === 'submitted' ? 'approved' : 'draft',
+        ...(status === 'submitted' && { approved_at: now, approved_by: user.id }),
+        ...(status === 'submitted' && !existing?.submitted_at && { submitted_at: now }),
+        ...(savedId ? { updated_at: now } : { created_by: user.id }),
       }
 
-      const reportData: Partial<DailyReport> = buildDailyReportSavePayload(formData, {
-        status: status === 'submitted' ? 'approved' : (status as ReportStatus),
-        cashPreviousDay: cashPreviousDay,
-        drawer: 0,
-      })
+      const query = savedId
+        ? supabase.from('daily_reports').update(row).eq('id', savedId)
+        : supabase.from('daily_reports').insert(row)
+      const { data: report, error: saveError } = await query.select('id').single()
+      if (saveError) throw saveError
+      setSavedId(report.id)
 
-      let data, error
+      await Promise.all(
+        ENTRY_KEYS.map((key) =>
+          replaceLines(
+            supabase,
+            ENTRY_TABLES[key],
+            'report_id',
+            report.id,
+            entries[key]
+              .filter((e) => parseMoney(e.amount) !== 0 || e.reason.trim())
+              .map((e) => ({ amount: parseMoney(e.amount), reason: e.reason.trim() || null }))
+          )
+        )
+      )
 
-      if (initialData) {
-        // Update existing report
-        reportData.updated_at = new Date().toISOString()
-        if (status === 'submitted') {
-          reportData.approved_at = new Date().toISOString()
-          reportData.approved_by = user.id
-        }
-
-        const result = await supabase
-          .from('daily_reports')
-          .update(reportData)
-          .eq('id', initialData.id)
-          .select('*, venues(name)')
-          .single()
-
-        data = result.data
-        error = result.error
-      } else {
-        // Create new report
-        reportData.created_by = user.id
-        reportData.submitted_at = status === 'submitted' ? new Date().toISOString() : undefined
-        reportData.approved_at = status === 'submitted' ? new Date().toISOString() : undefined
-        reportData.approved_by = status === 'submitted' ? user.id : undefined
-
-        const result = await supabase
-          .from('daily_reports')
-          .insert([reportData])
-          .select('*, venues(name)')
-          .single()
-
-        data = result.data
-        error = result.error
+      let notice = 'draft'
+      if (status === 'submitted') {
+        const { subject, html } = buildDailyReportEmail({
+          id: report.id,
+          action: reportId ? 'Updated' : 'Created',
+          venueName: venues.find((v) => v.id === venueId)?.name ?? 'Unknown Venue',
+          date,
+          author: user.display_name || user.email,
+          totals,
+        })
+        notice = (await requestVenueEmail(venueId, subject, html)) ? '1' : 'no-email'
       }
-
-      if (error) throw error
-
-      // Send email notification if report is created or submitted (not for drafts)
-      // Only send for submitted reports to avoid spam
-      if (data.id && status === 'submitted') {
-        try {
-          const venueIdForEmail = data.venue_id as string
-          const venueName =
-            venueNameFromJoinedRow(data as { venues?: { name: string } | null }) ||
-            (await fetchVenueNameById(supabase, venueIdForEmail))
-
-          const action = initialData ? 'Updated' : 'Created'
-          const subject = `EOD Report ${action} - ${venueName} - ${formData.for_date}`
-
-          const fmt = (n: number) => formatPln(n)
-          const totalService = (getTotalServiceKwotowy() + formData.service_10_percent) * 0.90
-          const totalCardPayment = formData.card_1 + formData.card_2
-          const totalIncomeFromDelivery = (formData.przelew + formData.glovo + formData.uber + formData.wolt + formData.pyszne + formData.bolt) * 0.70
-          const todaysCash = getTodaysCash(formData)
-
-          const body = `
-            <h2>EOD Report ${action}</h2>
-            <p><strong>Venue:</strong> ${venueName}</p>
-            <p><strong>Date:</strong> ${formData.for_date}</p>
-            <p><strong>${initialData ? 'Updated' : 'Created'} by:</strong> ${user.display_name || user.email}</p>
-            <p><strong>Status:</strong> Submitted</p>
-            <p><strong>Total Sales (Gross):</strong> ${fmt(formData.total_sale_gross)}</p>
-            <p style="font-size: 12px; color: #666; margin-top: -8px;">Card 1 + Card 2 + Cash + Flavor sold + Cash Deposits + Przelew + Glovo + Uber + Wolt + Pyszne + Bolt + Representacja 2</p>
-
-            <h3>Mini Calculations</h3>
-            <table style="border-collapse: collapse; margin-bottom: 16px;">
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Total Service</strong></td><td style="padding: 6px 0;">${fmt(totalService)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">(Service Kwotowy + Service 10%) × 0.90</td></tr>
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Total Card Payment</strong></td><td style="padding: 6px 0;">${fmt(totalCardPayment)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">Card 1 + Card 2</td></tr>
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Today's cash</strong></td><td style="padding: 6px 0;">${fmt(todaysCash)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">Cash + Flavor sold + Cash Deposits + Representacja 2</td></tr>
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Total Income from Delivery Apps</strong></td><td style="padding: 6px 0;">${fmt(totalIncomeFromDelivery)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">(Przelew + Glovo + Uber + Wolt + Pyszne + Bolt) × 0.70</td></tr>
-            </table>
-
-            <h3>End of Day Sales</h3>
-            <table style="border-collapse: collapse; margin-bottom: 16px;">
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Gross Revenue</strong></td><td style="padding: 6px 0;">${fmt(formData.gross_revenue)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">Total Card Payment + Total Income from Delivery + Representacja 2 + Cash + Flavor sold + Cash Deposits</td></tr>
-              <tr><td style="padding: 6px 12px 6px 0;"><strong>Net Revenue</strong></td><td style="padding: 6px 0;">${fmt(formData.net_revenue)}</td></tr>
-              <tr><td style="padding: 2px 12px 2px 0; font-size: 12px; color: #666;" colspan="2">Gross Revenue - Total Withdrawals - Total Service</td></tr>
-            </table>
-
-            <p style="font-size: 14px; color: #000;">
-              <a href="https://coco-report-app.vercel.app/reports/${data.id}" target="_blank">View Report</a>
-            </p>
-            `
-
-          // Recipients resolved server-side (staff cannot read other users via RLS)
-          try {
-            const { data: sessionData } = await supabase.auth.getSession()
-            const accessToken = sessionData.session?.access_token
-            const emailResponse = await fetch('/api/reports/notify-venue', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-              },
-              body: JSON.stringify({
-                venueId: venueIdForEmail,
-                subject,
-                html: body,
-                fromName: venueEmailFromName(venueName),
-              }),
-            })
-
-            const emailResult = await emailResponse.json()
-
-            if (emailResponse.ok) {
-              console.log('Email notifications:', emailResult.message, emailResult.recipients)
-            } else {
-              console.error('Failed to send email notifications:', emailResult)
-            }
-          } catch (emailError) {
-            console.error('Error sending email notifications:', emailError)
-            // Don't fail the save operation if email fails
-          }
-
-        } catch (emailError) {
-          console.error('Failed to send email notification:', emailError)
-          // Don't fail the entire save operation if email fails
-        }
-      }
-
-
-
-      // Save withdrawals to the new table
-      if (data.id) {
-        // First, delete existing withdrawals for this report (for updates)
-        if (initialData) {
-          await supabase
-            .from('report_withdrawals')
-            .delete()
-            .eq('report_id', data.id)
-        }
-
-        // Insert new withdrawals
-        const withdrawalsToSave = withdrawals.filter(w => w.amount > 0 || w.reason.trim())
-        if (withdrawalsToSave.length > 0) {
-          const { error: withdrawalsError } = await supabase
-            .from('report_withdrawals')
-            .insert(
-              withdrawalsToSave.map(w => ({
-                report_id: data.id,
-                amount: w.amount,
-                reason: w.reason.trim() || null
-              }))
-            )
-
-          if (withdrawalsError) throw withdrawalsError
-        }
-
-        // Save representacja1 entries
-        if (initialData) {
-          await supabase
-            .from('report_representacja_1')
-            .delete()
-            .eq('report_id', data.id)
-        }
-
-        const representacja1ToSave = representacja1.filter(r => r.amount > 0 || r.reason.trim())
-        if (representacja1ToSave.length > 0) {
-          const { error: representacja1Error } = await supabase
-            .from('report_representacja_1')
-            .insert(
-              representacja1ToSave.map(r => ({
-                report_id: data.id,
-                amount: r.amount,
-                reason: r.reason.trim() || null
-              }))
-            )
-
-          if (representacja1Error) throw representacja1Error
-        }
-
-        // Save service_kwotowy entries
-        if (initialData) {
-          await supabase
-            .from('report_service_kwotowy')
-            .delete()
-            .eq('report_id', data.id)
-        }
-
-        const serviceKwotowyToSave = serviceKwotowy.filter(s => s.amount > 0 || s.reason.trim())
-        if (serviceKwotowyToSave.length > 0) {
-          const { error: serviceKwotowyError } = await supabase
-            .from('report_service_kwotowy')
-            .insert(
-              serviceKwotowyToSave.map(s => ({
-                report_id: data.id,
-                amount: s.amount,
-                reason: s.reason.trim() || null
-              }))
-            )
-
-          if (serviceKwotowyError) throw serviceKwotowyError
-        }
-
-        // Save strata entries
-        if (initialData) {
-          await supabase
-            .from('report_strata')
-            .delete()
-            .eq('report_id', data.id)
-        }
-
-        const strataToSave = strata.filter(s => s.amount > 0 || s.reason.trim())
-        if (strataToSave.length > 0) {
-          const { error: strataError } = await supabase
-            .from('report_strata')
-            .insert(
-              strataToSave.map(s => ({
-                report_id: data.id,
-                amount: s.amount,
-                reason: s.reason.trim() || null
-              }))
-            )
-
-          if (strataError) throw strataError
-        }
-      }
-
-      if (initialData) {
-        // For edits, redirect back to the report detail page
-        router.push(`/reports/${initialData.id}`)
-      } else {
-        // For new reports, redirect to the report detail page
-        router.push(`/reports/${data.id}`)
-      }
-    } catch (error) {
-      console.error('Error saving report:', error)
-      setErrors({ submit: 'Failed to save report. Please try again.' })
-    } finally {
-      setSaving(false)
+      router.push(`/reports/${report.id}?saved=${notice}`)
+    } catch (e) {
+      console.error('Error saving report:', e)
+      setError(saveErrorMessage(e))
+      setSaving(null)
     }
   }
 
-  const formatCurrency = formatPln
-
-  const renderNumberInput = (field: keyof FormData, label: string, required = false) => {
-    const displayValue = displayValues[field] || ''
-
+  if (loading) return <Spinner />
+  if (loadError) return <Notice tone="error">{loadError}</Notice>
+  if (venues.length === 0) {
     return (
-      <div>
-        <label htmlFor={field} className="block text-sm font-medium text-gray-700">
-          {label} {required && '*'}
+      <Notice tone="warning">
+        No venues are assigned to your account. Ask an administrator to add one.
+      </Notice>
+    )
+  }
+
+  const amountInput = (field: AmountField, label: string) => {
+    const text = amounts[field] ?? ''
+    const invalid = Number.isNaN(parseMoney(text))
+    return (
+      <div key={field}>
+        <label htmlFor={field} className="mb-1 block text-sm font-medium text-gray-700">
+          {label}
         </label>
         <input
           type="text"
+          inputMode="decimal"
           id={field}
-          value={displayValue}
-          onChange={(e) => handleNumberInputChange(field, e.target.value)}
-          className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
+          value={text}
+          onChange={(e) => setAmounts((prev) => ({ ...prev, [field]: e.target.value }))}
+          aria-invalid={invalid}
           placeholder="0.00"
+          className={`${inputClass} text-right tabular-nums ${invalid ? 'border-red-500' : ''}`}
         />
-        {errors[field] && (
-          <p className="mt-1 text-sm text-red-600">{errors[field]}</p>
-        )}
       </div>
     )
   }
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600"></div>
-      </div>
-    )
-  }
+  const entryList = (key: EntryKey, title: string, addLabel: string) => (
+    <EntryList
+      title={title}
+      addLabel={addLabel}
+      entries={entries[key]}
+      onChange={(next) => setEntries((prev) => ({ ...prev, [key]: next }))}
+    />
+  )
+
+  const isSubmitted = Boolean(existing && existing.status !== 'draft')
+  const section = 'space-y-6 border-t border-gray-200 pt-6'
 
   return (
-    <div className="bg-white shadow sm:rounded-lg">
-      <div className="px-4 py-5 sm:p-6">
-        <form className="space-y-6">
-          {/* Basic Information */}
-          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
-            <div>
-              <label htmlFor="venue_id" className="block text-sm font-medium text-gray-700">
-                Venue *
-              </label>
-              <select
-                id="venue_id"
-                value={formData.venue_id}
-                onChange={(e) => handleInputChange('venue_id', e.target.value)}
-                className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900"
-              >
-                <option value="">Select a venue</option>
-                {venues.map((venue) => (
-                  <option key={venue.id} value={venue.id}>
-                    {venue.name}
-                  </option>
-                ))}
-              </select>
-              {errors.venue_id && (
-                <p className="mt-1 text-sm text-red-600">{errors.venue_id}</p>
-              )}
-            </div>
-
-            <div>
-              <label htmlFor="for_date" className="block text-sm font-medium text-gray-700">
-                Date *
-              </label>
-              <input
-                type="date"
-                id="for_date"
-                value={formData.for_date}
-                onChange={(e) => handleInputChange('for_date', e.target.value)}
-                className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900"
-              />
-              {errors.for_date && (
-                <p className="mt-1 text-sm text-red-600">{errors.for_date}</p>
-              )}
-            </div>
-          </div>
-
-          {/* Previous Day Cash Info */}
-          {cashPreviousDay > 0 && (
-            <div className="bg-blue-50 border border-blue-200 rounded-md p-4">
-              <div className="flex">
-                <div className="flex-shrink-0">
-                  <svg className="h-5 w-5 text-blue-400" fill="currentColor" viewBox="0 0 20 20">
-                    <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clipRule="evenodd" />
-                  </svg>
-                </div>
-                <div className="ml-3">
-                  <p className="text-sm text-blue-700">
-                    Previous day cash available: <span className="font-medium">{formatCurrency(cashPreviousDay)}</span>
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Sales Section */}
-          <div className="border-t border-gray-200 pt-6">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Sales & Payments</h3>
-
-            {/* Auto-calculated Total Sales Display */}
-            <div className="mb-6 p-4 bg-emerald-50 border border-emerald-200 rounded-md">
-              <div className="flex justify-between items-center">
-                <span className="text-sm font-medium text-emerald-800">Total Sales (Gross) - Auto Calculated:</span>
-                <span className="text-2xl font-bold text-emerald-900">{formatCurrency(formData.total_sale_gross)}</span>
-              </div>
-              <p className="text-xs text-emerald-700 mt-1">Card 1 + Card 2 + Cash + Flavor sold + Cash Deposits + Przelew + Glovo + Uber + Wolt + Pyszne + Bolt + Representacja 2</p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              {renderNumberInput('card_1', 'Card 1')}
-              {renderNumberInput('card_2', 'Card 2')}
-              {renderNumberInput('cash', 'Cash')}
-              {renderNumberInput('flavor', 'Flavor sold')}
-              {renderNumberInput('cash_deposits', 'Cash Deposits')}
-              {renderNumberInput('przelew', 'Przelew')}
-              {renderNumberInput('glovo', 'Glovo')}
-              {renderNumberInput('uber', 'Uber')}
-              {renderNumberInput('wolt', 'Wolt')}
-              {renderNumberInput('pyszne', 'Pyszne')}
-              {renderNumberInput('bolt', 'Bolt')}
-              {renderNumberInput('total_sale_with_special_payment', 'Representacja 2')}
-            </div>
-
-          </div>
-
-          {/* Expenditure Section (formerly Cash Management) */}
-          <div className="border-t border-gray-200 pt-6">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Expenditure</h3>
-
-            {/* Dynamic Withdrawals */}
-            <div className="mb-6">
-              <div className="flex items-center justify-between mb-4">
-                <h4 className="text-md font-medium text-gray-800">Withdrawals</h4>
-                <button
-                  type="button"
-                  onClick={addWithdrawal}
-                  className="inline-flex items-center px-3 py-2 border border-transparent text-sm leading-4 font-medium rounded-md text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
-                >
-                  <svg className="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-                  </svg>
-                  Add Withdrawal
-                </button>
-              </div>
-
-              <div className="space-y-4">
-                {withdrawals.map((withdrawal, index) => (
-                  <div key={withdrawal.id} className="flex items-center space-x-4 p-4 border border-gray-200 rounded-lg bg-gray-50">
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Withdrawal {index + 1}
-                      </label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <input
-                            type="text"
-                            value={displayValues[`withdrawal_${withdrawal.id}_amount`] || ''}
-                            onChange={(e) => {
-                              setDisplayValues(prev => ({ ...prev, [`withdrawal_${withdrawal.id}_amount`]: e.target.value }))
-                              updateWithdrawal(withdrawal.id, 'amount', parseFloat(e.target.value) || 0)
-                            }}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="0.00"
-                          />
-                        </div>
-                        <div>
-                          <input
-                            type="text"
-                            value={withdrawal.reason}
-                            onChange={(e) => updateWithdrawal(withdrawal.id, 'reason', e.target.value)}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Reason for withdrawal"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center">
-                      {withdrawals.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeWithdrawal(withdrawal.id)}
-                          className="p-2 text-red-600 hover:text-red-800 hover:bg-red-50 rounded-md"
-                        >
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                          </svg>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Total Withdrawals Display */}
-              <div className="mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-md">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-emerald-800">Total Withdrawals:</span>
-                  <span className="text-lg font-bold text-emerald-900">{formatCurrency(getTotalWithdrawals())}</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Service (Kwotowy) - Multiple Entries */}
-            <div className="mb-6">
-              <div className="flex items-center justify-between mb-4">
-                <h4 className="text-md font-medium text-gray-800">Service (Kwotowy)</h4>
-                <button
-                  type="button"
-                  onClick={addServiceKwotowy}
-                  className="inline-flex items-center px-3 py-2 border border-transparent text-sm leading-4 font-medium rounded-md text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
-                >
-                  <svg className="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-                  </svg>
-                  Add Service
-                </button>
-              </div>
-
-              <div className="space-y-4">
-                {serviceKwotowy.map((service, index) => (
-                  <div key={service.id} className="flex items-center space-x-4 p-4 border border-gray-200 rounded-lg bg-gray-50">
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Service {index + 1}
-                      </label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <input
-                            type="text"
-                            value={displayValues[`service_kwotowy_${service.id}_amount`] || ''}
-                            onChange={(e) => {
-                              setDisplayValues(prev => ({ ...prev, [`service_kwotowy_${service.id}_amount`]: e.target.value }))
-                              updateServiceKwotowy(service.id, 'amount', parseFloat(e.target.value) || 0)
-                            }}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Amount"
-                          />
-                        </div>
-                        <div>
-                          <input
-                            type="text"
-                            value={service.reason}
-                            onChange={(e) => updateServiceKwotowy(service.id, 'reason', e.target.value)}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Reason"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center">
-                      {serviceKwotowy.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeServiceKwotowy(service.id)}
-                          className="p-2 text-red-600 hover:text-red-800 hover:bg-red-50 rounded-md"
-                        >
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                          </svg>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-4 p-3 bg-purple-50 border border-purple-200 rounded-md">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-purple-800">Total Service (Kwotowy):</span>
-                  <span className="text-lg font-bold text-purple-900">{formatCurrency(getTotalServiceKwotowy())}</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Service (10%) - Single Field */}
-            <div className="mb-6">
-              {renderNumberInput('service_10_percent', 'Service (10%)')}
-            </div>
-
-            {/* Total Service (Kwotowy + Service 10%) */}
-            <div className="mb-6">
-              <div className="p-3 bg-purple-50 border border-purple-200 rounded-md">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-purple-800">Total Service (Kwotowy + Service 10%):</span>
-                  <span className="text-lg font-bold text-purple-900">{formatCurrency(getTotalServiceKwotowy() + formData.service_10_percent)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Management Info Section (NEW) */}
-          <div className="border-t border-gray-200 pt-6">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Management Info</h3>
-
-            {/* Representacja 1 - Moved from Sales & Payments */}
-            <div className="mb-6">
-              <div className="flex items-center justify-between mb-4">
-                <h4 className="text-md font-medium text-gray-800">Representacja 1</h4>
-                <button
-                  type="button"
-                  onClick={addRepresentacja1}
-                  className="inline-flex items-center px-3 py-2 border border-transparent text-sm leading-4 font-medium rounded-md text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
-                >
-                  <svg className="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-                  </svg>
-                  Add Representacja 1
-                </button>
-              </div>
-
-              <div className="space-y-4">
-                {representacja1.map((item, index) => (
-                  <div key={item.id} className="flex items-center space-x-4 p-4 border border-gray-200 rounded-lg bg-gray-50">
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Representacja 1 #{index + 1}
-                      </label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <input
-                            type="text"
-                            value={displayValues[`representacja1_${item.id}_amount`] || ''}
-                            onChange={(e) => {
-                              setDisplayValues(prev => ({ ...prev, [`representacja1_${item.id}_amount`]: e.target.value }))
-                              updateRepresentacja1(item.id, 'amount', parseFloat(e.target.value) || 0)
-                            }}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Amount"
-                          />
-                        </div>
-                        <div>
-                          <input
-                            type="text"
-                            value={item.reason}
-                            onChange={(e) => updateRepresentacja1(item.id, 'reason', e.target.value)}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Reason"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center">
-                      {representacja1.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeRepresentacja1(item.id)}
-                          className="p-2 text-red-600 hover:text-red-800 hover:bg-red-50 rounded-md"
-                        >
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                          </svg>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-md">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-blue-800">Total Representacja 1:</span>
-                  <span className="text-lg font-bold text-blue-900">{formatCurrency(getTotalRepresentacja1())}</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Staff Spent - Single Field */}
-            <div className="mb-6">
-              {renderNumberInput('staff_spent', 'Staff Spent')}
-            </div>
-
-            {/* Strata - Multiple Entries */}
-            <div className="mb-6">
-              <div className="flex items-center justify-between mb-4">
-                <h4 className="text-md font-medium text-gray-800">Strata</h4>
-                <button
-                  type="button"
-                  onClick={addStrata}
-                  className="inline-flex items-center px-3 py-2 border border-transparent text-sm leading-4 font-medium rounded-md text-white bg-emerald-600 hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
-                >
-                  <svg className="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-                  </svg>
-                  Add Strata
-                </button>
-              </div>
-
-              <div className="space-y-4">
-                {strata.map((item, index) => (
-                  <div key={item.id} className="flex items-center space-x-4 p-4 border border-gray-200 rounded-lg bg-gray-50">
-                    <div className="flex-1">
-                      <label className="block text-sm font-medium text-gray-700 mb-2">
-                        Strata {index + 1}
-                      </label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                          <input
-                            type="text"
-                            value={displayValues[`strata_${item.id}_amount`] || ''}
-                            onChange={(e) => {
-                              setDisplayValues(prev => ({ ...prev, [`strata_${item.id}_amount`]: e.target.value }))
-                              updateStrata(item.id, 'amount', parseFloat(e.target.value) || 0)
-                            }}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Amount"
-                          />
-                        </div>
-                        <div>
-                          <input
-                            type="text"
-                            value={item.reason}
-                            onChange={(e) => updateStrata(item.id, 'reason', e.target.value)}
-                            className="block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:ring-emerald-500 focus:border-emerald-500 sm:text-sm text-gray-900 placeholder-gray-500"
-                            placeholder="Reason"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center">
-                      {strata.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeStrata(item.id)}
-                          className="p-2 text-red-600 hover:text-red-800 hover:bg-red-50 rounded-md"
-                        >
-                          <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                          </svg>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-4 p-3 bg-red-50 border border-red-200 rounded-md">
-                <div className="flex justify-between items-center">
-                  <span className="text-sm font-medium text-red-800">Total Strata:</span>
-                  <span className="text-lg font-bold text-red-900">{formatCurrency(getTotalStrata())}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Mini Calculations Section (NEW) */}
-          <div className="border-t border-gray-200 pt-6">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Mini Calculations</h3>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {/* Total Service */}
-              <div className="p-4 bg-purple-50 border border-purple-200 rounded-lg">
-                <div className="text-sm font-medium text-purple-700 mb-1">Total Service</div>
-                <div className="text-xl font-bold text-purple-900">
-                  {formatCurrency((getTotalServiceKwotowy() + formData.service_10_percent) * 0.90)}
-                </div>
-                <div className="text-xs text-purple-600 mt-1">
-                  (Service Kwotowy + Service 10%) × 0.90
-                </div>
-              </div>
-
-              {/* Total Card Payment */}
-              <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg">
-                <div className="text-sm font-medium text-blue-700 mb-1">Total Card Payment</div>
-                <div className="text-xl font-bold text-blue-900">
-                  {formatCurrency(formData.card_1 + formData.card_2)}
-                </div>
-                <div className="text-xs text-blue-600 mt-1">
-                  Card 1 + Card 2
-                </div>
-              </div>
-
-              {/* Today's cash */}
-              <div className="p-4 bg-green-50 border border-green-200 rounded-lg">
-                <div className="text-sm font-medium text-green-700 mb-1">Today&apos;s cash</div>
-                <div className="text-xl font-bold text-green-900">
-                  {formatCurrency(getTodaysCash(formData))}
-                </div>
-                <div className="text-xs text-green-600 mt-1">
-                  Cash + Flavor sold + Cash Deposits + Representacja 2
-                </div>
-              </div>
-
-              {/* Total Income from Delivery Apps */}
-              <div className="p-4 bg-orange-50 border border-orange-200 rounded-lg">
-                <div className="text-sm font-medium text-orange-700 mb-1">Total Income from Delivery Apps</div>
-                <div className="text-xl font-bold text-orange-900">
-                  {formatCurrency(
-                    (formData.przelew + formData.glovo + formData.uber + formData.wolt + formData.pyszne + formData.bolt) * 0.70
-                  )}
-                </div>
-                <div className="text-xs text-orange-600 mt-1">
-                  (Przelew + Glovo + Uber + Wolt + Pyszne + Bolt) × 0.70
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* End of Day Sales Section */}
-          <div className="border-t border-gray-200 pt-6">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">End of Day Sales</h3>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {/* Gross Revenue */}
-              <div className="p-4 bg-green-50 border border-green-200 rounded-lg">
-                <div className="text-sm font-medium text-green-700 mb-1">Gross Revenue</div>
-                <div className="text-xl font-bold text-green-900">
-                  {formatCurrency(formData.gross_revenue)}
-                </div>
-                <div className="text-xs text-green-600 mt-1">
-                  Total Card Payment + Total Income from Delivery + Representacja 2 + Cash + Flavor sold + Cash Deposits
-                </div>
-              </div>
-
-              {/* Net Revenue */}
-              <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg">
-                <div className="text-sm font-medium text-blue-700 mb-1">Net Revenue</div>
-                <div className="text-xl font-bold text-blue-900">
-                  {formatCurrency(formData.net_revenue)}
-                </div>
-                <div className="text-xs text-blue-600 mt-1">
-                  Gross Revenue - Total Withdrawals - Total Service
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Error Display */}
-          {errors.submit && (
-            <div className="bg-red-50 border border-red-200 rounded-md p-4">
-              <div className="flex">
-                <div className="flex-shrink-0">
-                  <svg className="h-5 w-5 text-red-400" fill="currentColor" viewBox="0 0 20 20">
-                    <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-                  </svg>
-                </div>
-                <div className="ml-3">
-                  <p className="text-sm text-red-700">{errors.submit}</p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Action Buttons */}
-          <div className="flex justify-end space-x-3 pt-6 border-t border-gray-200">
-            <button
-              type="button"
-              onClick={() => router.back()}
-              className="bg-white py-2 px-4 border border-gray-300 rounded-md shadow-sm text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSave('draft')}
-              disabled={saving}
-              className="bg-gray-600 hover:bg-gray-700 text-white py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500 disabled:opacity-50"
-            >
-              {saving ? 'Saving...' : 'Save Draft'}
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSave('submitted')}
-              disabled={saving}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-emerald-500 disabled:opacity-50"
-            >
-              {saving ? 'Submitting...' : 'Submit Report'}
-            </button>
-          </div>
-        </form>
+    <form
+      // Pressing Enter in a field must not submit the report and email everyone
+      onSubmit={(e) => e.preventDefault()}
+      className="space-y-6 rounded-lg bg-white px-4 py-5 shadow sm:p-6"
+    >
+      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
+        <div>
+          <label htmlFor="venue_id" className="mb-1 block text-sm font-medium text-gray-700">
+            Venue
+          </label>
+          <select
+            id="venue_id"
+            value={venueId}
+            onChange={(e) => setVenueId(e.target.value)}
+            className={inputClass}
+          >
+            <option value="">Select a venue</option>
+            {venues.map((venue) => (
+              <option key={venue.id} value={venue.id}>
+                {venue.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label htmlFor="for_date" className="mb-1 block text-sm font-medium text-gray-700">
+            Date
+          </label>
+          <input
+            type="date"
+            id="for_date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            className={inputClass}
+          />
+        </div>
       </div>
-    </div>
+
+      {previousCash > 0 && (
+        <p className="rounded-md border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
+          Previous day cash available:{' '}
+          <span className="font-medium">{formatPln(previousCash)}</span>
+        </p>
+      )}
+
+      <div className={section}>
+        <h3 className="text-lg font-medium text-gray-900">Sales &amp; Payments</h3>
+        <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+          {SALES_FIELDS.map(([field, label]) => amountInput(field, label))}
+        </div>
+        <div className="rounded-md border border-emerald-200 bg-emerald-50 p-4" aria-live="polite">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-medium text-emerald-800">Total Sales (Gross)</span>
+            <span className="text-2xl font-bold tabular-nums text-emerald-900">
+              {formatPln(totals.grossSales)}
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-emerald-700">{FORMULAS.grossSales}</p>
+        </div>
+      </div>
+
+      <div className={section}>
+        <h3 className="text-lg font-medium text-gray-900">Expenditure</h3>
+        {entryList('withdrawals', 'Withdrawals', 'Add withdrawal')}
+        {entryList('serviceKwotowy', 'Service (Kwotowy)', 'Add service')}
+        {amountInput('service_10_percent', 'Service (10%)')}
+      </div>
+
+      <div className={section}>
+        <h3 className="text-lg font-medium text-gray-900">Management Info</h3>
+        {entryList('representacja1', 'Representacja 1', 'Add representacja')}
+        {amountInput('staff_spent', 'Staff Spent')}
+        {entryList('strata', 'Strata', 'Add strata')}
+      </div>
+
+      <div className={section}>
+        <h3 className="text-lg font-medium text-gray-900">Totals</h3>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <Total label="Total Service" value={totals.service} formula={FORMULAS.service} />
+          <Total label="Total Card Payment" value={totals.cards} formula={FORMULAS.cards} />
+          <Total label="Today's cash" value={totals.todaysCash} formula={FORMULAS.todaysCash} />
+          <Total label="Total Income from Delivery Apps" value={totals.delivery} formula={FORMULAS.delivery} />
+          <Total label="Gross Revenue" value={totals.grossRevenue} formula={FORMULAS.grossRevenue} />
+          <Total label="Net Revenue" value={totals.netRevenue} formula={FORMULAS.netRevenue} />
+        </div>
+      </div>
+
+      {error && <Notice tone="error">{error}</Notice>}
+
+      <div className="flex flex-col-reverse gap-3 border-t border-gray-200 pt-6 sm:flex-row sm:justify-end">
+        <button
+          type="button"
+          onClick={() => router.back()}
+          disabled={saving !== null}
+          className="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm hover:bg-gray-50 disabled:opacity-50"
+        >
+          Cancel
+        </button>
+        {/* Saving a submitted report as a draft would silently drop it from the Financial Report */}
+        {!isSubmitted && (
+          <button
+            type="button"
+            onClick={() => save('draft')}
+            disabled={saving !== null}
+            className="rounded-md border border-emerald-600 bg-white px-4 py-2 text-sm font-medium text-emerald-700 shadow-sm hover:bg-emerald-50 disabled:opacity-50"
+          >
+            {saving === 'draft' ? 'Saving…' : 'Save Draft'}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => save('submitted')}
+          disabled={saving !== null}
+          className="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+        >
+          {saving === 'submitted' ? 'Saving…' : isSubmitted ? 'Save Changes' : 'Submit Report'}
+        </button>
+      </div>
+    </form>
   )
 }

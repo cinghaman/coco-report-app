@@ -62,3 +62,7 @@ export function canEditReport(
   if (user.role === 'staff' && canAccessVenue(user, report.venue_id)) return true
   return false
 }
+
+export function canManageUsers(user: Pick<User, 'role'>): boolean {
+  return user.role === 'admin' || user.role === 'owner'
+}

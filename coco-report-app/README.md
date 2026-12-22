@@ -14,7 +14,7 @@ A modern, mobile-first daily reporting system for Coco venues built with Next.js
 
 ## Tech Stack
 
-- **Frontend**: Next.js 15, TypeScript, Tailwind CSS
+- **Frontend**: Next.js 16, TypeScript, Tailwind CSS
 - **Backend**: Supabase (PostgreSQL, Auth, Storage)
 - **Authentication**: Supabase Auth with SSR support
 - **Database**: PostgreSQL with Row Level Security (RLS)

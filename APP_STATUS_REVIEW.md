@@ -1,7 +1,7 @@
 # Coco Reporting App - Status Review
 **Date:** January 21, 2025  
 **Version:** 0.1.0  
-**Framework:** Next.js 16.0.7 with React 19.2.1
+**Framework:** Next.js 16.5.3 with React 19.3.1
 
 ---
 
@@ -22,7 +22,7 @@ The Coco Reporting App is a **production-ready** daily reporting system for Coco
 ## 🏗️ Architecture & Tech Stack
 
 ### Frontend
-- **Framework:** Next.js 16.0.7 (App Router)
+- **Framework:** Next.js 16.5.3 (App Router)
 - **React:** 19.2.1
 - **TypeScript:** 5.x
 - **Styling:** Tailwind CSS 4.x
@@ -203,11 +203,10 @@ coco-report-app/
 
 ### Authentication
 - `POST /api/auth/reset-password` - Request password reset
-- `GET /api/users` - Get all users (super admin only)
-- `POST /api/users/approve` - Approve pending users
+- `POST /api/users/approve` - Approve users or revoke access (super admin only)
 
 ### Admin
-- `POST /api/admin/users/create` - Create new user (super admin only)
+- `GET|POST|PUT|DELETE /api/admin/users` - List, create, edit and delete users (admin/owner)
 
 ### Reports
 - `DELETE /api/reports/[id]` - Delete report (admin/owner only)
@@ -314,13 +313,10 @@ See `EMAIL_NOTIFICATIONS_SETUP.md` for the full list.
 - None
 
 ### Medium Priority
-1. **TypeScript Build Errors Ignored**
-   - Status: Build succeeds but type errors exist
-   - Impact: Potential runtime errors
-   - Recommendation: Fix type errors incrementally
+1. ~~**TypeScript errors ignored by the build**~~ - fixed; the build now fails on type errors
 
 2. **Hardcoded Super Admin Emails**
-   - Locations: `proxy.ts`, `api/admin/users/create/route.ts`, `api/users/route.ts`
+   - Location: `src/lib/super-admin.ts`
    - Impact: Requires code changes to add/remove super admins
    - Recommendation: Move to environment variable or database config
 
