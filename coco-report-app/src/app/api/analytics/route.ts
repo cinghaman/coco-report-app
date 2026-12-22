@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { supabaseAdmin } from '@/lib/supabase-admin'
+import { requireUser } from '@/lib/api-auth'
 import { cache, generateCacheKey } from '@/lib/cache'
 import { aggregateAnalyticsByPeriod } from '@/lib/analytics-aggregation'
 import {
@@ -32,41 +32,18 @@ const REPORT_FIELDS = `
 
 export async function POST(request: NextRequest) {
   try {
-    const admin = supabaseAdmin
-    if (!admin) {
-      return NextResponse.json({ error: 'Supabase admin client not configured' }, { status: 500 })
-    }
+    const auth = await requireUser(request, ['admin', 'owner'])
+    if (!auth.ok) return auth.response
+    const { admin, user } = auth
 
-    const { startDate, endDate, userId, userRole, venueId } = await request.json()
+    const { startDate, endDate, venueId } = await request.json()
 
     if (!startDate || !endDate) {
       return NextResponse.json({ error: 'Start date and end date are required' }, { status: 400 })
     }
 
-    if (!userId) {
-      return NextResponse.json({ error: 'User id is required' }, { status: 400 })
-    }
-
-    if (userRole !== 'admin' && userRole !== 'owner') {
-      return NextResponse.json({ error: 'Access denied. Only administrators can view analytics.' }, { status: 403 })
-    }
-
-    const { data: requester, error: requesterError } = await admin
-      .from('users')
-      .select('id, role, venue_ids')
-      .eq('id', userId)
-      .single()
-
-    if (requesterError || !requester) {
-      return NextResponse.json({ error: 'User not found' }, { status: 403 })
-    }
-
-    if (requester.role !== userRole) {
-      return NextResponse.json({ error: 'Access denied' }, { status: 403 })
-    }
-
     const scopedVenueIds: string[] | null =
-      requester.role === 'owner' ? null : (requester.venue_ids ?? [])
+      user.role === 'owner' ? null : user.venueIds
 
     if (scopedVenueIds && scopedVenueIds.length === 0) {
       return NextResponse.json({ error: 'No venues assigned to this account' }, { status: 403 })
@@ -83,7 +60,7 @@ export async function POST(request: NextRequest) {
     const cacheKey = generateCacheKey('financial-report-v3', {
       startDate: startStr,
       endDate: endStr,
-      userId,
+      userId: user.id,
       venueId: effectiveVenueId || (scopedVenueIds ? scopedVenueIds.join(',') : 'all'),
     })
 
